@@ -3,3 +3,4 @@
 
 /.playwright-mcp
 /node_modules
+/.wrangler

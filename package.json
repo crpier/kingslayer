@@ -4,9 +4,17 @@
   "type": "module",
   "scripts": {
     "test:web-host": "node --test web/host.test.mjs",
-    "test:web": "node scripts/audit-web.mjs"
+    "test:web": "node scripts/audit-web.mjs",
+    "deploy:web": "wrangler pages deploy target/web --project-name chess3 --branch main",
+    "verify:web": "node scripts/check-web-deployment.mjs"
   },
   "devDependencies": {
-    "playwright": "1.64.0"
+    "playwright": "1.64.0",
+    "wrangler": "4.152.0"
+  },
+  "overrides": {
+    "miniflare": {
+      "undici": "7.30.1"
+    }
   }
 }

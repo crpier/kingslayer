@@ -20,8 +20,10 @@ if (process.env.WEB_MOBILE_CASE && !mobileCases.some(device => device.name === p
   throw new Error('Unknown WEB_MOBILE_CASE; use phone, small-phone, landscape-phone or tablet.');
 }
 
+const externalUrl = process.env.WEB_URL ? new URL(process.env.WEB_URL) : null;
+if (externalUrl && externalUrl.protocol !== 'https:') throw new Error('WEB_URL must use HTTPS.');
 const root = resolve('target/web');
-await readFile(resolve(root, 'chess3.wasm')); // Fail before launching if the build is missing.
+if (!externalUrl) await readFile(resolve(root, 'chess3.wasm')); // Fail before launching if the build is missing.
 await mkdir('artifacts/web', { recursive: true });
 const output = await mkdtemp(resolve('artifacts/web/headless-'));
 const files = new Map([
@@ -41,7 +43,9 @@ const server = createServer(async (request, response) => {
     response.writeHead(500).end();
   }
 });
-await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+if (!externalUrl) await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+const url = externalUrl?.href || `http://127.0.0.1:${server.address().port}/`;
+console.log(`Auditing ${url}; evidence: ${output}`);
 let browser;
 try {
   // Override with WEB_CHROMIUM=/usr/bin/chromium to use a system installation.
@@ -53,7 +57,7 @@ try {
     try {
       const page = await context.newPage();
       page.setDefaultTimeout(15_000);
-      const result = await auditBrowser(page, directory, `http://127.0.0.1:${server.address().port}/`, density);
+      const result = await auditBrowser(page, directory, url, density);
       execFileSync('bash', ['scripts/check-web-captures.sh', directory], { stdio: 'inherit' });
       await writeFile(resolve(directory, 'report.json'), JSON.stringify(result, null, 2));
       console.log(JSON.stringify(result, null, 2));
@@ -69,7 +73,7 @@ try {
     try {
       const page = await context.newPage();
       page.setDefaultTimeout(15_000);
-      const result = await auditMobile(page, directory, `http://127.0.0.1:${server.address().port}/`);
+      const result = await auditMobile(page, directory, url);
       execFileSync('bash', ['scripts/check-mobile-captures.sh', directory], { stdio: 'inherit' });
       await writeFile(resolve(directory, 'report.json'), JSON.stringify(result, null, 2));
       console.log(JSON.stringify(result, null, 2));
@@ -78,5 +82,5 @@ try {
 
 } finally {
   await browser?.close();
-  await new Promise(resolve => server.close(resolve));
+  if (server.listening) await new Promise(resolve => server.close(resolve));
 }

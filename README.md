@@ -52,7 +52,52 @@ npx --yes http-server@14.1.1 target/web -a 127.0.0.1 -p 8080 -c-1
 
 Open **http://127.0.0.1:8080/**. Use HTTP rather than opening `index.html` as a local file. Subsequent builds only need SDK activation and `./scripts/build-web.sh`; the native `cargo run --release` is unchanged.
 
-`target/web/` contains the four static deployment files: `index.html`, `host.js`, `chess3.js`, and `chess3.wasm` (about **1.8 MB total**, before HTTP compression). They can be hosted together at a site root or subdirectory on GitHub Pages, Cloudflare Pages or itch.io; serve `.wasm` as `application/wasm`. No backend, credentials, shared-memory isolation headers, or runtime CDN dependencies are required. Hosting/publishing is not performed by the build script.
+`target/web/` contains the four game files (`index.html`, `host.js`, `chess3.js`, `chess3.wasm`, about **1.8 MB** before HTTP compression), plus `font-license.txt`, `404.html` and Cloudflare’s `_headers` configuration. Deploy the **whole directory**, including the font copyright/license. These can be hosted together at a site root or subdirectory on GitHub Pages, Cloudflare Pages or itch.io; serve `.wasm` as `application/wasm`. No backend, credentials, shared-memory isolation headers, or runtime CDN dependencies are required. Hosting/publishing is not performed by the build script.
+
+### Cloudflare Pages production deployment
+
+Live game: **https://chess3.crispier.me/**. Production Pages project: **`chess3`**, branch **`main`**, fallback URL **https://chess3-cea.pages.dev/**. The custom hostname serves the release over HTTPS. Its CNAME was added through the authenticated Cloudflare dashboard because the existing Wrangler OAuth session has Pages access, not DNS-edit permission.
+
+| DNS field | Value |
+| --- | --- |
+| Zone | `crispier.me` |
+| Type | `CNAME` |
+| Name | `chess3` |
+| Target | `chess3-cea.pages.dev` |
+| Proxy | Proxied (orange cloud) |
+| TTL | Auto |
+
+The record above is already configured. Do not recreate it or replace unrelated records. Pages manages the hostname validation and HTTPS certificate. No home server, port forwarding, or ongoing local process is needed.
+
+Deployment is a **manual direct upload**, not a Git-triggered build. The repository contains `wrangler.jsonc` and pinned Wrangler/npm dependencies; no credentials belong in Git. For an update:
+
+```sh
+npm ci
+# Only if not already authenticated:
+npx wrangler login
+source artifacts/toolchains/emsdk/emsdk_env.sh
+./scripts/build-web.sh
+cargo test
+npm run test:web-host
+npm run deploy:web
+npm run verify:web -- https://chess3-cea.pages.dev/
+# Verify the custom domain as well:
+npm run verify:web -- https://chess3.crispier.me/
+```
+
+`deploy:web` uploads the **current local build** to production, including any uncommitted changes. It does not build, commit, push, or connect a Git provider. Rebuild first; ensure any uncommitted changes are intentional. `verify:web` checks real HTTPS, HTTP-to-HTTPS redirects, deployed SHA-256 hashes against the local release, Wasm MIME, cache revalidation, nosniff and actual 404 responses. Fixed-name JS/Wasm assets revalidate instead of retaining stale cached releases. The build also copies the bundled font’s license into the public release. Wrangler’s Miniflare dependency currently needs an `undici@7.30.1` override to avoid known advisories; review this override when upgrading Wrangler.
+
+Existing deployments and rollback are available under **Workers & Pages → chess3 → Deployments**. Do not delete the project to undo a bad release; roll back to a known working deployment. The account’s unrelated Pages projects and DNS records are not part of this deployment.
+
+To run the same rendered-input regression suite **against a public deployment**, without opening your personal browser:
+
+```sh
+WEB_URL=https://chess3-cea.pages.dev/ WEB_CHROMIUM=/usr/bin/chromium npm run test:web
+# Or the primary custom domain:
+WEB_URL=https://chess3.crispier.me/ WEB_CHROMIUM=/usr/bin/chromium npm run test:web
+```
+
+This uses isolated headless Chromium, requires HTTPS and produces the usual screenshot/OCR reports. `WEB_AUDIT` and `WEB_MOBILE_CASE` can restrict the suite as below. Production checks do not change infrastructure or shared game state: each browser has its own local match. Real Android/iOS testing is still separate from touch emulation.
 
 ### Isolated headless browser verification
 
@@ -69,7 +114,7 @@ Alternatively, use an existing Chromium executable **in its own isolated headles
 WEB_CHROMIUM=/usr/bin/chromium npm run test:web
 ```
 
-The headless audit starts a loopback server on a free port, uses real mouse/keyboard/touch events, and checks canvas screenshots through ImageMagick/Tesseract OCR. These two tools are required. It runs at 1× and 2× pixel density, checks the actual backing resolution, and switches live to 1.25× to verify fractional scaling and click alignment. It verifies the countdown, selection/readiness, human movement, an Easy CPU reply, level changes, rules, simultaneous White/Black orders, manual/focus pause, Tab escape, ignored off-canvas commands, compact/undersized resizing, Q and fullscreen. Paused captures must be byte-identical; browser errors fail the run. The mobile suite covers 390×844 at 3× density, 320×568, 844×390 and a 768×1024 tablet at 2×: completed/fast taps, full-hex selection, ignored drag/multi-touch/cancel gestures, CPU play/levels, manual/focus pause, paginated rules/movement, promotion, flip, both local sides, confirmations and cancellation, rotation, Black resignation, fullscreen and too-small recovery. Evidence goes to fresh `artifacts/web/headless-*` directories. Browser and test server close even on failure. Your normal browser, accounts and desktop focus are untouched.
+By default the headless audit starts a loopback server on a free port (or uses an HTTPS deployment supplied through `WEB_URL`), uses real mouse/keyboard/touch events, and checks canvas screenshots through ImageMagick/Tesseract OCR. These two tools are required. It runs at 1× and 2× pixel density, checks the actual backing resolution, and switches live to 1.25× to verify fractional scaling and click alignment. It verifies the countdown, selection/readiness, human movement, an Easy CPU reply, level changes, rules, simultaneous White/Black orders, manual/focus pause, Tab escape, ignored off-canvas commands, compact/undersized resizing, Q and fullscreen. Paused captures must be byte-identical; browser errors fail the run. The mobile suite covers 390×844 at 3× density, 320×568, 844×390 and a 768×1024 tablet at 2×: completed/fast taps, full-hex selection, ignored drag/multi-touch/cancel gestures, CPU play/levels, manual/focus pause, paginated rules/movement, promotion, flip, both local sides, confirmations and cancellation, rotation, Black resignation, fullscreen and too-small recovery. Evidence goes to fresh `artifacts/web/headless-*` directories. Browser and test server close even on failure. Your normal browser, accounts and desktop focus are untouched.
 
 The combined audit takes several minutes (especially with software WebGL). Run a subset when iterating:
 

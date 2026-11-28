@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Static desktop-browser build. Source emsdk_env.sh before running this script.
+# Static desktop/mobile-browser build. Source emsdk_env.sh before running this script.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 for tool in emcc cargo cmake rustup; do
@@ -14,6 +14,7 @@ export CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_RUSTFLAGS='-C link-arg=-sUSE_GLFW=
 cargo build --release --target wasm32-unknown-emscripten
 out=target/web
 mkdir -p "$out"
-cp web/index.html web/host.js "$out/"
+cp web/index.html web/host.js web/_headers web/404.html "$out/"
+cp assets/fonts/LICENSE "$out/font-license.txt"
 cp target/wasm32-unknown-emscripten/release/chess3.js target/wasm32-unknown-emscripten/release/chess3.wasm "$out/"
 printf '\nWeb build: %s\nServe with: npx --yes http-server@14.1.1 target/web -a 127.0.0.1 -p 8080 -c-1\n' "$out"

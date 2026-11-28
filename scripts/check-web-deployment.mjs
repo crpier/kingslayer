@@ -1,0 +1,31 @@
+// Check the actual public deployment against the local release, without credentials.
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+
+const base = new URL(process.argv[2] || 'https://chess3.crispier.me/');
+assert.equal(base.protocol, 'https:', 'Deployment checks require HTTPS');
+if (!base.pathname.endsWith('/')) base.pathname += '/';
+const files = ['index.html', 'host.js', 'chess3.js', 'chess3.wasm', 'font-license.txt'];
+const assets = [];
+const hash = bytes => createHash('sha256').update(bytes).digest('hex');
+for (const file of files) {
+  const url = new URL(file === 'index.html' ? './' : file, base);
+  const response = await fetch(url, { signal: AbortSignal.timeout(30_000), cache: 'no-store' });
+  assert.equal(response.status, 200, `${url}: unexpected HTTP status`);
+  assert.equal(new URL(response.url).origin, base.origin, 'Unexpected cross-origin redirect');
+  const bytes = Buffer.from(await response.arrayBuffer());
+  assert.equal(hash(bytes), hash(await readFile(`target/web/${file}`)), `${file}: deployed bytes differ from local build`);
+  assert.equal(response.headers.get('x-content-type-options'), 'nosniff');
+  assert.match(response.headers.get('cache-control') || '', /must-revalidate/);
+  if (file.endsWith('.wasm')) assert.equal(response.headers.get('content-type')?.split(';')[0], 'application/wasm');
+  assets.push({ file, bytes: bytes.length, sha256: hash(bytes) });
+}
+const missing = await fetch(new URL('__deployment_check_missing__', base), { signal: AbortSignal.timeout(30_000) });
+assert.equal(missing.status, 404, 'Missing assets must not return the game HTML with status 200');
+const http = new URL(base);
+http.protocol = 'http:';
+const redirect = await fetch(http, { redirect: 'manual', signal: AbortSignal.timeout(30_000) });
+assert.ok([301, 302, 307, 308].includes(redirect.status), 'HTTP must redirect to HTTPS');
+assert.equal(new URL(redirect.headers.get('location'), http).protocol, 'https:');
+console.log(JSON.stringify({ url: base.href, assets, checks: 'HTTPS, redirect, MIME, release hashes, revalidation, nosniff, real 404' }, null, 2));
