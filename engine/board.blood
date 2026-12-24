@@ -1,0 +1,162 @@
+namespace chess
+
+// The board is a radius-five hexagon inside an 11 by 11 axial grid.
+// The rectangular index also gives the canonical (file, rank) move order.
+@repr(C) @derive(Copy, Eq)
+pub struct Hex { q: i32 = 0, r: i32 = 0 }
+
+priv fn hex(q: i32, r: i32) -> Hex { Hex { q, r } }
+
+pub fn Hex.on_board(h: Hex) -> bool {
+    h.q >= -5 && h.q <= 5 && h.r >= -5 && h.r <= 5 && (h.q + h.r).abs() <= 5
+}
+
+priv fn Hex.index(h: Hex) -> u64 { (h.q * 11 + h.r + 60).to_u64() }
+priv fn cell(i: u64) -> Hex { hex((i / 11).to_i32() - 5, (i % 11).to_i32() - 5) }
+priv fn Hex.add(h: Hex, d: Hex) -> Hex { hex(h.q + d.q, h.r + d.r) }
+pub fn Hex.distance(a: Hex, b: Hex) -> i32 {
+    let q = a.q - b.q
+    let r = a.r - b.r
+    std.num.max(std.num.max(q.abs(), r.abs()), (q + r).abs())
+}
+
+priv fn edges() -> [Hex; 6] {
+    [hex(1, -1), hex(1, 0), hex(0, 1), hex(-1, 1), hex(-1, 0), hex(0, -1)]
+}
+
+priv const WHITE: u32 = 0
+priv const PAWN: u32 = 1
+priv const KNIGHT: u32 = 2
+priv const BISHOP: u32 = 3
+priv const ROOK: u32 = 4
+priv const QUEEN: u32 = 5
+priv const KING: u32 = 6
+
+@repr(C) @derive(Copy)
+pub struct Piece { side: u32 = 0, kind: u32 = 0 }
+
+priv fn power(kind: u32) -> u32 {
+    match kind {
+        1 => 1,
+        4 => 3,
+        5 => 4,
+        _ => 2,
+    }
+}
+
+pub fn Piece.promotes(p: Piece, h: Hex) -> bool {
+    p.kind == PAWN && !h.add(hex(0, if p.side == WHITE { -1 } else { 1 })).on_board()
+}
+
+@repr(C) @derive(Copy, Eq)
+pub struct Order { origin: Hex = Hex {}, to: Hex = Hex {}, promotion: u32 = 0 }
+
+@repr(C) @derive(Copy)
+pub struct Route {
+    tiles: [Hex; 10] = [Hex {}; 10]
+    count: u64 = 0
+}
+
+pub fn Route.push(mut route: Route, h: Hex) {
+    route.tiles[route.count] = h
+    route.count += 1
+}
+
+pub fn Route.goal(route: Route) -> Hex { route.tiles[route.count - 1] }
+
+pub struct Board { cells: [Piece; 121] = [Piece {}; 121] }
+
+pub fn Board.at(board: Board, h: Hex) -> Piece { board.cells[h.index()] }
+pub fn Board.put(mut board: Board, h: Hex, p: Piece) { board.cells[h.index()] = p }
+
+priv fn opening() -> Board {
+    let board = Board {}
+    let back = [ROOK, KNIGHT, BISHOP, QUEEN, KING, BISHOP, KNIGHT, BISHOP, ROOK]
+    for i in 0..9 {
+        let q = i.to_i32() - 4
+        let r = std.num.min(5, 5 - q)
+        for side in 0..2 {
+            let sign: i32 = if side == 0 { 1 } else { -1 }
+            board.put(hex(q * sign, r * sign), Piece { side: side.to_u32(), kind: back[i] })
+            board.put(hex(q * sign, (r - 1) * sign), Piece { side: side.to_u32(), kind: PAWN })
+        }
+    }
+    board
+}
+
+// A single path finder drives previews, move validation and attack tests.
+// The first clear bend in edge order wins when a bishop has two choices.
+priv fn path(board: Board, origin: Hex, to: Hex) -> Route {
+    let empty = Route {}
+    if !origin.on_board() || !to.on_board() || origin == to { return empty }
+    let p = board.at(origin)
+    let target = board.at(to)
+    if p.kind == 0 || (target.kind != 0 && target.side == p.side) { return empty }
+    let d = origin.distance(to)
+    let route = Route {}
+    if p.kind == KNIGHT {
+        if d == 2 { route.push(to) }
+        return route
+    }
+    if p.kind == PAWN {
+        let sign: i32 = if p.side == WHITE { 1 } else { -1 }
+        if to == origin.add(hex(0, -sign)) || to == origin.add(hex(sign, -sign)) ||
+            to == origin.add(hex(-sign, 0)) { route.push(to) }
+        return route
+    }
+    if d == 1 {
+        route.push(to)
+        return route
+    }
+    if d == 2 && (p.kind == BISHOP || p.kind == QUEEN) {
+        for dir in edges() {
+            let mid = origin.add(dir)
+            if mid.on_board() && mid.distance(to) == 1 && board.at(mid).kind == 0 {
+                route.push(mid)
+                route.push(to)
+                break
+            }
+        }
+        return route
+    }
+    if p.kind != ROOK && p.kind != QUEEN { return empty }
+    let q = to.q - origin.q
+    let r = to.r - origin.r
+    if q != 0 && r != 0 && q + r != 0 { return empty }
+    let dir = hex(q / d, r / d)
+    let tile = origin
+    while tile != to {
+        tile = tile.add(dir)
+        if tile != to && board.at(tile).kind != 0 { return empty }
+        route.push(tile)
+    }
+    route
+}
+
+@repr(C) @derive(Copy)
+pub struct Targets {
+    orders: [Order; 64] = [Order {}; 64]
+    count: u64 = 0
+}
+
+priv fn Targets.push(mut list: Targets, order: Order) {
+    list.orders[list.count] = order
+    list.count += 1
+}
+
+priv fn legal(board: Board, origin: Hex) -> Targets {
+    let list = Targets {}
+    let p = board.at(origin)
+    for i in 0..121 {
+        let to = cell(i)
+        if path(board, origin, to).count == 0 { continue }
+        if p.promotes(to) {
+            for kind in [QUEEN, ROOK, BISHOP, KNIGHT] {
+                list.push(Order { origin, to, promotion: kind })
+            }
+        } else {
+            list.push(Order { origin, to })
+        }
+    }
+    list
+}

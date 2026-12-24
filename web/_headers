@@ -4,5 +4,8 @@
   Referrer-Policy: strict-origin-when-cross-origin
   Permissions-Policy: camera=(), microphone=(), geolocation=()
 
+/online.js
+  Content-Type: text/javascript; charset=utf-8
+
 /chess3.wasm
   Content-Type: application/wasm

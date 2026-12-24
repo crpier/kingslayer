@@ -1,0 +1,286 @@
+namespace chess
+
+priv fn place(mut g: Game, q: i32, r: i32, side: u32, kind: u32) {
+    let anchor = hex(q, r)
+    g.units[g.count] = Unit { id: g.count, anchor, pos: point(anchor), piece: Piece { side, kind } }
+    g.count += 1
+}
+
+priv fn fixture() -> Game {
+    let g = Game { now: START }
+    place(mut g, 0, 5, 0, KING)
+    place(mut g, 0, -5, 1, KING)
+    g
+}
+
+test "touch rim extends into empty space and respects tile boundaries" {
+    let t = Table { layout: layout(320.0, 512.0, 1) }
+    let edge = t.layout.cy + 5.5 * ROOT3 * t.layout.radius
+    assert pick(t, 160.0, edge + 4.0) == hex(0, 5)
+    assert !pick(t, 160.0, edge + 6.0).on_board()
+    assert pick(t, 160.0, edge - ROOT3 * t.layout.radius - 1.0) == hex(0, 4)
+    t.flipped = 1
+    assert pick(t, 160.0, edge + 4.0) == hex(0, -5)
+    t.layout.touch = 0
+    assert !pick(t, 160.0, edge + 4.0).on_board()
+}
+
+test "hover stains the active button without changing its hit box or the paused clock" {
+    let g = fixture()
+    let t = Table { dialog: MENU, layout: layout(1280.0, 900.0, 0) }
+    let log = Log {}
+    let c = Canvas { items: [Draw {}; 1536], count: 0 }
+    draw(mut c, mut t, g)
+    let b = t.buttons[0]
+    t.mouse = Point { x: b.x, y: b.y }
+    for reduced in [0u32, 1] {
+        reduce_motion(mut t, reduced)
+        frame(mut t, mut g, mut log, 1280.0, 900.0, 0, 1, 0, 45.0)
+        draw(mut c, mut t, g)
+        let stains = 0u32
+        for i in 0..c.count.to_u64() {
+            let d = c.items[i]
+            if d.op == BUTTON_ART && d.color >= 9 {
+                stains += 1
+                assert d.size > 0.0
+                assert (d.size == 1.0) == (reduced != 0)
+            }
+        }
+        assert stains == 1
+        assert hit(t, b.x, b.y) == BACK
+        assert hit(t, b.x - 1.0, b.y) == 0
+        assert g.now == START
+    }
+    frame(mut t, mut g, mut log, 1280.0, 900.0, 1, 1, 0, 45.0)
+    assert t.hot == 0
+}
+
+test "finished matches block resignation and promotion but allow replay" {
+    let g = fixture()
+    let t = Table { focused: 1 }
+    g.outcome = 1
+    action(mut t, mut g, RESIGN)
+    assert t.dialog == 0
+    action(mut t, mut g, CYCLE)
+    assert t.presets[0] == QUEEN
+    action(mut t, mut g, PAUSE)
+    assert t.dialog == REPLAY
+}
+
+test "finished online menus still open the room on desktop and touch" {
+    let g = fixture()
+    g.outcome = 1
+    let c = Canvas { items: [Draw {}; 1536], count: 0 }
+    for touch in [0u32, 1] {
+        let t = Table { layout: layout(1280.0, 900.0, touch), online: 1, dialog: MENU }
+        draw(mut c, mut t, g)
+        let room = false
+        for i in 0..t.count {
+            let op = t.buttons[i].action
+            assert op != RESIGN && op != CYCLE && op < PRESET
+            if op == QUICK { room = action(mut t, mut g, op) == 3 }
+        }
+        assert room
+    }
+}
+
+test "cuts linger across queued legs and disappear with reduced motion" {
+    let g = fixture()
+    let log = Log {}
+    let t = Table { local: 1 }
+    place(mut g, 0, 3, 0, PAWN)
+    assert submit(mut g, 2, Order { origin: hex(0, 3), to: hex(0, 2) }, false) == 0
+    assert submit(mut g, 2, Order { origin: hex(0, 2), to: hex(0, 1) }, true) == 0
+    let c = Canvas { items: [Draw {}; 1536], count: 0 }
+    for k in 0..18 {
+        frame(mut t, mut g, mut log, 1280.0, 900.0, 0, 1, 0, 100.0)
+        draw(mut c, mut t, g)
+        let count = 0u64
+        for i in 0..t.cuts.len() { if t.cuts[i].id == 2 { count += 1 } }
+        assert count == (if k >= 11 && k < 15 { 2u64 } else { 1u64 })
+    }
+    reduce_motion(mut t, 1)
+    draw(mut c, mut t, g)
+    for i in 0..t.cuts.len() { assert t.cuts[i].id == NONE }
+    assert g.units[2].moving()
+}
+
+test "motion and results use only dark shadows inside the board" {
+    let g = fixture()
+    let log = Log {}
+    let t = Table { local: 1 }
+    let c = Canvas { items: [Draw {}; 1536], count: 0 }
+    place(mut g, 0, 4, 1, PAWN)
+    t.selected[1] = 2
+    assert submit(mut g, 2, Order { origin: hex(0, 4), to: hex(0, 5), promotion: QUEEN }, false) == 0
+    for k in 0..21 {
+        frame(mut t, mut g, mut log, 1280.0, 900.0, 0, 1, 0, 100.0)
+        draw(mut c, mut t, g)
+        assert c.count.to_u64() < c.items.len()
+        for i in 0..c.count.to_u64() {
+            let d = c.items[i]
+            // Only the crimson rim may emit light.
+            if d.op == GLOW && d.color != BLOOD { assert d.color < 0x300000 }
+        }
+    }
+    assert g.outcome == 2
+}
+
+test "the final capture fades on a stopped online clock" {
+    let g = fixture()
+    let log = Log {}
+    let t = Table { online: 1, paused: 1 }
+    g.outcome = 1
+    frame(mut t, mut g, mut log, 1280.0, 900.0, 0, 1, 0, 90.0)
+    assert t.finish_ms == 90
+    frame(mut t, mut g, mut log, 1280.0, 900.0, 0, 1, 1, 90.0)
+    assert t.finish_ms == 90
+    for i in 0..10 { frame(mut t, mut g, mut log, 1280.0, 900.0, 0, 1, 0, 100.0) }
+    assert t.finish_ms == 800
+    assert g.now == START
+    assert g.outcome == 1
+}
+
+test "opening and six-power limits are independent" {
+    let g = Game {}
+    setup(mut g)
+    assert g.count == 36
+    let order = Order { origin: hex(0, 4), to: hex(0, 3) }
+    assert submit(mut g, 18, order, false) == COUNTDOWN
+    g.now = START
+    for i in 0..g.count {
+        let u = g.units[i]
+        if u.piece.kind != PAWN { continue }
+        let sign: i32 = if u.piece.side == 0 { -1 } else { 1 }
+        let mv = Order { origin: u.anchor, to: hex(u.anchor.q, u.anchor.r + sign) }
+        let expected: u32 = if free_power(g, u.piece.side) == 0 { FULL } else { 0 }
+        assert submit(mut g, i, mv, false) == expected
+    }
+    assert free_power(g, 0) == 0
+    assert free_power(g, 1) == 0
+    let log = Log {}
+    advance(mut g, 1199, mut log)
+    assert free_power(g, 0) == 0
+    advance(mut g, 1, mut log)
+    assert free_power(g, 1) == 6
+    assert free_power(g, 0) == 6
+}
+
+test "empty-board geometry and alternate bishop path" {
+    let board = Board {}
+    let counts: [u64; 6] = [3, 12, 18, 30, 36, 6]
+    for i in 0..6 {
+        board.put(Hex {}, Piece { kind: i.to_u32() + 1 })
+        assert legal(board, Hex {}).count == counts[i]
+    }
+    board.put(Hex {}, Piece { kind: BISHOP })
+    board.put(hex(1, 0), Piece { kind: PAWN })
+    assert path(board, Hex {}, hex(1, 1)).tiles[0] == hex(0, 1)
+    board.put(hex(0, 1), Piece { kind: PAWN })
+    assert path(board, Hex {}, hex(1, 1)).count == 0
+}
+
+test "contact is simultaneous and only the stronger mover keeps its queue" {
+    for rival in [ROOK, QUEEN] {
+        let g = fixture()
+        let log = Log {}
+        place(mut g, 0, 0, 0, QUEEN)
+        place(mut g, 0, 4, 1, rival)
+        assert submit(mut g, 2, Order { origin: Hex {}, to: hex(0, 4) }, false) == 0
+        assert submit(mut g, 3, Order { origin: hex(0, 4), to: Hex {} }, false) == 0
+        assert submit(mut g, 2, Order { origin: hex(0, 4), to: hex(1, 3) }, true) == 0
+        advance(mut g, 3000, mut log)
+        assert g.losses[1] == 1
+        assert log.events[0].tile == hex(0, 2)
+        if rival == QUEEN {
+            assert g.losses[0] == 1
+            assert log.count == 2
+        } else {
+            assert g.units[2].queued == 1
+            advance(mut g, 3000, mut log)
+            assert g.units[2].anchor == hex(1, 3)
+        }
+    }
+}
+
+test "promotion changes the cost and geometry of the next leg" {
+    let g = fixture()
+    let log = Log {}
+    place(mut g, 1, -4, 0, PAWN)
+    assert submit(mut g, 2, Order { origin: hex(1, -4), to: hex(1, -5), promotion: ROOK }, false) == 0
+    assert submit(mut g, 2, Order { origin: hex(1, -5), to: hex(1, 0) }, true) == 0
+    preset(mut g, 0, QUEEN)
+    advance(mut g, 1200, mut log)
+    assert g.units[2].piece.kind == ROOK
+    assert free_power(g, 0) == 3
+    assert g.units[2].route.count == 5
+    assert log.events[0].action == PROMOTION
+}
+
+test "king capture ends play before a queued leg, and a quiet board draws" {
+    let g = fixture()
+    let log = Log {}
+    place(mut g, 0, -4, 0, PAWN)
+    assert danger(g, idle(g), 1)
+    cpu(mut g, 0, false)
+    assert danger(g, idle(g), 1)
+    advance(mut g, 2000, mut log)
+    assert g.outcome == 1
+    assert g.now == START + 1200
+    let quiet = fixture()
+    advance(mut quiet, 9000000, mut log)
+    assert quiet.outcome == 6
+    assert quiet.now == START + QUIET
+}
+
+test "a knight jumps over a ground mover but can be intercepted as it lands" {
+    let g = fixture()
+    let log = Log {}
+    place(mut g, 0, 0, 0, KNIGHT)
+    place(mut g, 0, 1, 1, ROOK)
+    assert submit(mut g, 2, Order { origin: Hex {}, to: hex(0, 2) }, false) == 0
+    assert submit(mut g, 3, Order { origin: hex(0, 1), to: Hex {} }, false) == 0
+    advance(mut g, 1200, mut log)
+    assert g.units[2].anchor == hex(0, 2)
+    assert g.units[3].anchor == Hex {}
+    assert submit(mut g, 2, Order { origin: hex(0, 2), to: hex(2, 0) }, false) == 0
+    place(mut g, 2, 1, 1, BISHOP)
+    assert submit(mut g, 4, Order { origin: hex(2, 1), to: hex(2, 0) }, false) == 0
+    advance(mut g, 1200, mut log)
+    assert g.losses == [1, 1]
+}
+
+test "friendly reservations block crossing a committed lane but queues reserve nothing" {
+    let g = fixture()
+    let log = Log {}
+    place(mut g, 0, 2, 0, ROOK)
+    place(mut g, -2, 0, 0, ROOK)
+    assert submit(mut g, 2, Order { origin: hex(0, 2), to: Hex {} }, false) == 0
+    assert submit(mut g, 2, Order { origin: Hex {}, to: hex(0, -1) }, true) == 0
+    assert submit(mut g, 3, Order { origin: hex(-2, 0), to: hex(2, 0) }, false) == ILLEGAL
+    place(mut g, 1, -1, 0, PAWN)
+    assert submit(mut g, 4, Order { origin: hex(1, -1), to: hex(0, -1) }, false) == 0
+    advance(mut g, 2400, mut log)
+    assert g.units[2].queued == 0
+    assert !g.units[2].moving()
+    assert log.events[log.count - 1].action == DROPPED
+    assert free_power(g, 0) == 6
+}
+
+test "simultaneous king captures end the game at the same tick across frame sizes" {
+    for frame in [17u64, 100, 2400] {
+        let g = fixture()
+        let log = Log {}
+        place(mut g, 0, -4, 0, PAWN)
+        place(mut g, 0, 4, 1, PAWN)
+        assert submit(mut g, 2, Order { origin: hex(0, -4), to: hex(0, -5), promotion: ROOK }, false) == 0
+        assert submit(mut g, 3, Order { origin: hex(0, 4), to: hex(0, 5), promotion: QUEEN }, false) == 0
+        for i in 0..80 {
+            step(mut g, mut log, frame.to_f64())
+            if g.outcome != 0 { break }
+        }
+        assert g.outcome == 5
+        assert g.now == START + 1200
+        assert g.losses == [1, 1]
+    }
+}

@@ -1,0 +1,187 @@
+namespace chess
+
+priv const START: u64 = 3000
+priv const STEP: u64 = 20
+priv const QUIET: u64 = 180000
+priv const BUDGET: u32 = 6
+priv const FINISHED: u32 = 1
+priv const COUNTDOWN: u32 = 2
+priv const COMMITTED: u32 = 3
+priv const FULL: u32 = 4
+priv const ILLEGAL: u32 = 5
+
+@repr(C) @derive(Copy)
+pub struct Point { x: f64 = 0.0, y: f64 = 0.0 }
+
+priv const ROOT3: f64 = 1.7320508075688772
+
+priv fn point(h: Hex) -> Point {
+    let q = h.q.to_f64()
+    Point { x: q * ROOT3 / 2.0, y: h.r.to_f64() + q / 2.0 }
+}
+
+pub fn Point.minus(a: Point, b: Point) -> Point { Point { x: a.x - b.x, y: a.y - b.y } }
+pub fn Point.dot(a: Point, b: Point) -> f64 { a.x * b.x + a.y * b.y }
+pub fn Point.length(a: Point) -> f64 { a.dot(a).sqrt() }
+
+@repr(C) @derive(Copy)
+pub struct Unit {
+    id: u64 = 0
+    piece: Piece = Piece {}
+    anchor: Hex = Hex {}
+    pos: Point = Point {}
+    speed: f64 = 0.0
+    route: Route = Route {}
+    queue: [Order; 2] = [Order {}; 2]
+    queued: u32 = 0
+    promotion: u32 = 5
+}
+
+pub fn Unit.moving(u: Unit) -> bool { u.route.count != 0 }
+
+@repr(C)
+pub struct Game {
+    units: [Unit; 91] = [Unit {}; 91]
+    count: u64 = 0
+    now: u64 = 0
+    progress: u64 = 3000
+    losses: [u32; 2] = [0; 2]
+    outcome: u32 = 0
+    history: u32 = 0
+}
+
+priv fn setup(mut game: Game) {
+    let board = opening()
+    for i in 0..121 {
+        let piece = board.cells[i]
+        if piece.kind == 0 { continue }
+        let anchor = cell(i)
+        game.units[game.count] = Unit { id: game.count, piece, anchor, pos: point(anchor) }
+        game.count += 1
+    }
+}
+
+priv fn idle(game: Game) -> Board {
+    let board = Board {}
+    for i in 0..game.count {
+        let u = game.units[i]
+        if !u.moving() && u.piece.kind != 0 { board.put(u.anchor, u.piece) }
+    }
+    board
+}
+
+priv fn free_power(game: Game, side: u32) -> u32 {
+    let left = BUDGET
+    for i in 0..game.count {
+        let u = game.units[i]
+        if u.piece.side == side && u.moving() { left -= power(u.piece.kind) }
+    }
+    left
+}
+
+// Reservations overlay stationary pieces, even newly landed enemies.
+// Only project the selected mover's future captures and promotions.
+priv fn projection(game: Game, index: u64) -> (Board, Hex) {
+    let board = idle(game)
+    let unit = game.units[index]
+    let piece = unit.piece
+    for i in 0..game.count {
+        let other = game.units[i]
+        if i != index && other.piece.side == piece.side {
+            for j in 0..other.route.count { board.put(other.route.tiles[j], other.piece) }
+        }
+    }
+    let origin = unit.anchor
+    if unit.moving() {
+        origin = unit.route.goal()
+        if piece.promotes(origin) { piece.kind = unit.promotion }
+        for i in 0..unit.queued.to_u64() {
+            if board.at(origin).side != piece.side { board.put(origin, Piece {}) }
+            let queued = unit.queue[i]
+            origin = queued.to
+            if queued.promotion != 0 { piece.kind = queued.promotion }
+        }
+        board.put(origin, piece)
+    }
+    (board, origin)
+}
+
+priv fn targets(game: Game, index: u64) -> Targets {
+    let u = game.units[index]
+    if game.outcome != 0 || (u.moving() && (game.now < START || u.queued == 2)) {
+        return Targets {}
+    }
+    let projected = projection(game, index)
+    legal(projected.0, projected.1)
+}
+
+priv struct Plan {
+    order: Order = Order {}
+    route: Route = Route {}
+    duration: u64 = 0
+    error: u32 = 0
+}
+
+priv fn plan(game: Game, index: u64, request: Order, append: bool) -> Plan {
+    if game.outcome != 0 { return Plan { error: FINISHED } }
+    if game.now < START { return Plan { error: COUNTDOWN } }
+    if index >= game.count { return Plan { error: ILLEGAL } }
+    let u = game.units[index]
+    if append {
+        if !u.moving() { return Plan { error: ILLEGAL } }
+        if u.queued == 2 { return Plan { error: COMMITTED } }
+    } else {
+        if u.anchor != request.origin { return Plan { error: ILLEGAL } }
+        if u.moving() { return Plan { error: COMMITTED } }
+        if power(u.piece.kind) > free_power(game, u.piece.side) { return Plan { error: FULL } }
+    }
+    let projected = projection(game, index)
+    if request.origin != projected.1 { return Plan { error: ILLEGAL } }
+    let route = path(projected.0, request.origin, request.to)
+    if route.count == 0 { return Plan { error: ILLEGAL } }
+    let piece = projected.0.at(request.origin)
+    let order = request
+    if piece.promotes(order.to) {
+        if order.promotion == 0 { order.promotion = u.promotion }
+        if order.promotion < KNIGHT || order.promotion > QUEEN { return Plan { error: ILLEGAL } }
+    } else if order.promotion != 0 {
+        return Plan { error: ILLEGAL }
+    }
+    let duration: u64 = if piece.kind == KING { 800 } else { route.count * 1200 }
+    Plan { order, route, duration }
+}
+
+priv fn commit(mut unit: Unit, action: Plan) {
+    unit.route = action.route
+    let prev = point(action.order.origin)
+    let length: f64 = 0.0
+    for i in 0..action.route.count {
+        let next = point(action.route.tiles[i])
+        length += next.minus(prev).length()
+        prev = next
+    }
+    unit.speed = length / (action.duration.to_f64() / 1000.0)
+    if action.order.promotion != 0 { unit.promotion = action.order.promotion }
+}
+
+priv fn submit(mut game: Game, index: u64, request: Order, append: bool) -> u32 {
+    let action = plan(game, index, request, append)
+    if action.error != 0 { return action.error }
+    if append {
+        let slot = game.units[index].queued.to_u64()
+        game.units[index].queue[slot] = action.order
+        game.units[index].queued += 1
+    } else {
+        commit(mut game.units[index], action)
+    }
+    0
+}
+
+priv fn preset(mut game: Game, side: u32, kind: u32) {
+    if kind < KNIGHT || kind > QUEEN { return }
+    for i in 0..game.count {
+        if game.units[i].piece.side == side && !game.units[i].moving() {
+            game.units[i].promotion = kind
+        }
+    }
+}

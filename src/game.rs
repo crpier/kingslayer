@@ -1,5 +1,9 @@
 //! Rendering-independent rules for the documented Hex Chess house variant.
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+#[path = "game/online.rs"]
+pub(crate) mod online;
 
 pub const RADIUS: i32 = 5;
 
@@ -33,7 +37,7 @@ impl CpuLevel {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Hex {
     pub q: i32,
     pub r: i32,
@@ -74,7 +78,7 @@ pub const EDGES: [Hex; 6] = [
     Hex::new(-1, 0),
     Hex::new(0, -1),
 ];
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Side {
     White,
     Black,
@@ -98,7 +102,7 @@ impl Side {
         Hex::new(0, if self == Self::White { -1 } else { 1 })
     }
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Kind {
     Pawn,
     Knight,
@@ -109,6 +113,14 @@ pub enum Kind {
 }
 impl Kind {
     pub const PROMOTIONS: [Self; 4] = [Self::Queen, Self::Rook, Self::Bishop, Self::Knight];
+    pub fn power(self) -> usize {
+        match self {
+            Self::Pawn => 1,
+            Self::Knight | Self::Bishop | Self::King => 2,
+            Self::Rook => 3,
+            Self::Queen => 4,
+        }
+    }
     pub fn name(self) -> &'static str {
         match self {
             Self::Pawn => "Pawn",
@@ -140,18 +152,21 @@ impl Kind {
         }
     }
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Piece {
     pub side: Side,
     pub kind: Kind,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Move {
     pub from: Hex,
     pub to: Hex,
     pub promotion: Option<Kind>,
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
+const DRAW_KINGS: &str = "Both kings captured simultaneously";
+const DRAW_QUIET: &str = "3 minutes without a capture or pawn advance";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub enum Outcome {
     Playing,
     KingCaptured(Side),
@@ -315,7 +330,8 @@ impl Position {
     }
 }
 pub const START_DELAY: u64 = 3000;
-pub const MOVE_LIMIT: usize = 2;
+pub const POWER_LIMIT: usize = 6;
+pub const QUEUE_LIMIT: usize = 2;
 const STEP: u64 = 20;
 const QUIET: u64 = 180_000;
 const ROOT3: f64 = 1.7320508075688772;
@@ -328,7 +344,7 @@ fn point(h: Hex) -> (f64, f64) {
 fn distance(a: (f64, f64), b: (f64, f64)) -> f64 {
     (a.0 - b.0).hypot(a.1 - b.1)
 }
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Unit {
     pub id: u64,
     pub anchor: Hex,
@@ -337,6 +353,7 @@ pub struct Unit {
     pub y: f64,
     route: VecDeque<Hex>,
     goal: Option<Hex>,
+    queued: Vec<Move>,
     speed: f64,
     promotion: Kind,
 }
@@ -370,7 +387,21 @@ impl Unit {
             .filter(|h| !h.add(self.piece.side.forward()).on_board())
             .map(|_| self.promotion)
     }
-    /// Planned travel in simulation ticks; captures or death can end it earlier.
+    pub fn queued(&self) -> &[Move] {
+        &self.queued
+    }
+    /// The piece after all committed and queued promotions, assuming successful landings.
+    pub fn planned_piece(&self) -> Piece {
+        let kind = self
+            .queued
+            .iter()
+            .rev()
+            .find_map(|mv| mv.promotion)
+            .or_else(|| self.promoting_to())
+            .unwrap_or(self.piece.kind);
+        Piece { kind, ..self.piece }
+    }
+    /// Planned travel for the current leg; captures or death can end it earlier.
     pub fn remaining_ms(&self) -> u64 {
         if !self.marching() {
             return 0;
@@ -401,9 +432,9 @@ impl Unit {
                 .is_some_and(|h| distance(self.pos(), point(h)) > CONTACT)
     }
 }
+#[cfg(test)]
 #[derive(Clone, Copy)]
 pub struct Order {
-    pub id: u64,
     pub mv: Move,
     pub piece: Piece,
 }
@@ -415,26 +446,72 @@ pub enum Rejection {
     Full,
     Illegal,
 }
-impl Rejection {
-    pub fn message(self) -> &'static str {
-        match self {
-            Self::Finished => "The game has ended.",
-            Self::Countdown => "Move rejected: the opening countdown was still running.",
-            Self::Committed => {
-                "Move rejected: that piece was already committed. Nothing was queued."
+
+const EVENT_WINDOW_MS: u64 = 2_500;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EventKind {
+    Arrival,
+    Capture,
+    Interception,
+    /// A weaker mover fell; the payload is the winning kind.
+    Overpowered(Kind),
+    Promotion,
+}
+
+/// A resolved board change. For a capture or moving clash, the piece is the casualty.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoardEvent {
+    pub at: u64,
+    pub tile: Hex,
+    pub kind: EventKind,
+    pub piece: Piece,
+}
+impl BoardEvent {
+    pub fn message(&self) -> String {
+        let side = self.piece.side.name();
+        let piece = self.piece.kind.name();
+        let tile = self.tile.label();
+        let action = match self.kind {
+            EventKind::Arrival => "arrived at",
+            EventKind::Capture => "captured at",
+            EventKind::Interception => "intercepted near",
+            EventKind::Overpowered(winner) => {
+                let enemy = self.piece.side.other().name();
+                let winner = winner.name();
+                return format!("{enemy} {winner} beat {side} {piece} near {tile}");
             }
-            Self::Full => "Move rejected: both slots were occupied. Nothing was queued.",
-            Self::Illegal => "Move rejected: that destination or lane was unavailable.",
-        }
+            EventKind::Promotion => return format!("{side} promoted to {piece} at {tile}"),
+        };
+        format!("{side} {piece} {action} {tile}")
+    }
+
+    fn record(self, moves: &mut Vec<String>, recent: &mut VecDeque<Self>) {
+        moves.push(self.message());
+        recent.push_back(self);
     }
 }
-/// Two independent committed moves per side. No post-move cooldown, passive damage,
-/// healing, army advance or cancellation. Physical travel and interception run together.
+
+struct MovePlan {
+    mv: Move,
+    route: VecDeque<Hex>,
+    // Seconds, as used to compute simulation speed.
+    duration: f64,
+}
+
+/// Each side can commit up to six power at once. A mover's power is also
+/// its strength in a clash. Movement has no ramp-up or cooldown.
 pub struct Game {
     pub position: Position,
     pub moves: Vec<String>,
     pub outcome: Outcome,
+    // Presentation only; points into the full log even after recent events expire.
+    compact_history_index: Option<usize>,
+    recent: VecDeque<BoardEvent>,
     units: Vec<Unit>,
+    // Most recent failure per seat, in resolution order. Offline takes the
+    // overall latest; room views expose only their own seat's failure.
+    queue_failures: Vec<(u64, Side, Hex)>,
     now: u64,
     simulated: u64,
     last_progress: u64,
@@ -464,6 +541,7 @@ impl Game {
                     y,
                     route: VecDeque::new(),
                     goal: None,
+                    queued: vec![],
                     speed: 0.,
                     promotion: Kind::Queen,
                 }
@@ -472,8 +550,11 @@ impl Game {
         let mut g = Self {
             position,
             units,
+            queue_failures: vec![],
             moves: vec![],
             outcome: Outcome::Playing,
+            compact_history_index: None,
+            recent: VecDeque::new(),
             now: 0,
             simulated: 0,
             last_progress: START_DELAY,
@@ -484,6 +565,13 @@ impl Game {
     }
     pub fn now(&self) -> u64 {
         self.now
+    }
+    /// Resolved changes from the last 2.5 seconds of game time, oldest first.
+    pub fn recent_events(&self) -> impl Iterator<Item = &BoardEvent> {
+        self.recent.iter()
+    }
+    pub(crate) fn compact_history_event(&self) -> Option<&String> {
+        self.compact_history_index.and_then(|i| self.moves.get(i))
     }
     pub fn units(&self) -> &[Unit] {
         &self.units
@@ -513,17 +601,25 @@ impl Game {
                 .any(|king| self.committed_threat_at(side, king.anchor))
     }
     pub fn active(&self, side: Side) -> usize {
+        self.movers(side).count()
+    }
+    pub fn power_used(&self, side: Side) -> usize {
+        self.movers(side).map(|u| u.piece.kind.power()).sum()
+    }
+    pub fn power_free(&self, side: Side) -> usize {
+        POWER_LIMIT - self.power_used(side)
+    }
+    fn movers(&self, side: Side) -> impl Iterator<Item = &Unit> {
         self.units
             .iter()
-            .filter(|u| u.piece.side == side && u.marching())
-            .count()
+            .filter(move |u| u.piece.side == side && u.marching())
     }
+    #[cfg(test)]
     pub fn orders(&self) -> Vec<Order> {
         self.units
             .iter()
             .filter_map(|u| {
                 u.goal.map(|to| Order {
-                    id: u.id,
                     mv: Move {
                         from: u.anchor,
                         to,
@@ -534,7 +630,7 @@ impl Game {
             })
             .collect()
     }
-    fn planning(&self, side: Side) -> Position {
+    fn planning(&self, side: Side, exclude_route: Option<u64>) -> Position {
         let mut pieces: BTreeMap<Hex, Piece> = self
             .units
             .iter()
@@ -547,7 +643,7 @@ impl Game {
         for u in self
             .units
             .iter()
-            .filter(|u| u.piece.side == side && u.marching())
+            .filter(|u| u.piece.side == side && u.marching() && Some(u.id) != exclude_route)
         {
             for &h in &u.route {
                 pieces.insert(h, u.piece);
@@ -562,9 +658,53 @@ impl Game {
         if self.outcome != Outcome::Playing || u.marching() {
             return vec![];
         }
-        self.planning(u.piece.side).legal_from(u.anchor)
+        self.planning(u.piece.side, None).legal_from(u.anchor)
     }
-    pub fn submit(&mut self, id: u64, mv: Move) -> Result<(), Rejection> {
+    /// Normal targets for an idle piece, or projected append targets for a mover.
+    pub fn targets(&self, id: u64) -> Vec<Move> {
+        if self.unit(id).is_some_and(Unit::marching) {
+            self.append_position(id)
+                .map_or_else(|_| vec![], |(_, from, position)| position.legal_from(from))
+        } else {
+            self.legal_from(id)
+        }
+    }
+    fn append_position(&self, id: u64) -> Result<(&Unit, Hex, Position), Rejection> {
+        if self.outcome != Outcome::Playing {
+            return Err(Rejection::Finished);
+        }
+        if self.now < START_DELAY {
+            return Err(Rejection::Countdown);
+        }
+        let u = self.unit(id).ok_or(Rejection::Illegal)?;
+        let mut from = u.goal.ok_or(Rejection::Illegal)?;
+        if u.queued.len() >= QUEUE_LIMIT {
+            return Err(Rejection::Committed);
+        }
+        let mut position = self.planning(u.piece.side, Some(id));
+        // Assume this plan reaches its destinations. Captured enemies stay gone
+        // after we leave a tile, but other friendly reservations stay in place.
+        for to in std::iter::once(from).chain(u.queued.iter().map(|mv| mv.to)) {
+            if position
+                .pieces
+                .get(&to)
+                .is_some_and(|p| p.side != u.piece.side)
+            {
+                position.pieces.remove(&to);
+            }
+            from = to;
+        }
+        position.pieces.insert(from, u.planned_piece());
+        Ok((u, from, position))
+    }
+    fn append_plan(&self, id: u64, mv: Move) -> Result<MovePlan, Rejection> {
+        let (u, from, position) = self.append_position(id)?;
+        if mv.from != from {
+            return Err(Rejection::Illegal);
+        }
+        Self::move_plan(&position, mv, u.promotion)
+    }
+    fn plan(&self, id: u64, mv: Move) -> Result<MovePlan, Rejection> {
         if self.outcome != Outcome::Playing {
             return Err(Rejection::Finished);
         }
@@ -578,24 +718,92 @@ impl Game {
         if u.marching() {
             return Err(Rejection::Committed);
         }
-        if self.active(u.piece.side) >= MOVE_LIMIT {
+        if u.piece.kind.power() > self.power_free(u.piece.side) {
             return Err(Rejection::Full);
         }
+        Self::move_plan(&self.planning(u.piece.side, None), mv, u.promotion)
+    }
+    fn move_plan(
+        planning: &Position,
+        mut mv: Move,
+        promotion: Kind,
+    ) -> Result<MovePlan, Rejection> {
         if !mv.to.on_board() {
             return Err(Rejection::Illegal);
         }
-        let mut mv = mv;
-        if u.piece.kind == Kind::Pawn
-            && !mv.to.add(u.piece.side.forward()).on_board()
+        let piece = planning.pieces[&mv.from];
+        if piece.kind == Kind::Pawn
+            && !mv.to.add(piece.side.forward()).on_board()
             && mv.promotion.is_none()
         {
-            mv.promotion = Some(u.promotion);
+            mv.promotion = Some(promotion);
         }
-        let planning = self.planning(u.piece.side);
         if !planning.legal_from(mv.from).contains(&mv) {
             return Err(Rejection::Illegal);
         }
         let route = planning.path(mv);
+        let duration = match piece.kind {
+            Kind::King => 0.8,
+            Kind::Knight => 1.2,
+            _ => route.len() as f64 * 1.2,
+        };
+        Ok(MovePlan {
+            mv,
+            route,
+            duration,
+        })
+    }
+    /// Planned waypoints (excluding the origin) and travel time for a new
+    /// commitment or an appended move. Combat may change the result.
+    pub(crate) fn preview(&self, id: u64, mv: Move) -> Option<(Vec<Hex>, u64)> {
+        let plan = if self.unit(id).is_some_and(Unit::marching) {
+            self.append_plan(id, mv)
+        } else {
+            self.plan(id, mv)
+        }
+        .ok()?;
+        Some((plan.route.into(), (plan.duration * 1000.).round() as u64))
+    }
+    pub fn enqueue(&mut self, id: u64, mv: Move) -> Result<(), Rejection> {
+        let plan = self.append_plan(id, mv)?;
+        self.units
+            .iter_mut()
+            .find(|u| u.id == id)
+            .unwrap()
+            .queued
+            .push(plan.mv);
+        Ok(())
+    }
+    /// Remove future moves starting at the given zero-based index, inclusive.
+    pub fn truncate_queue(&mut self, id: u64, from: usize) -> bool {
+        let Some(u) = self
+            .units
+            .iter_mut()
+            .find(|u| u.id == id && from < u.queued.len())
+        else {
+            return false;
+        };
+        u.queued.truncate(from);
+        true
+    }
+    /// The most recent automatic continuation that could not start.
+    pub fn take_queue_failure(&mut self) -> Option<(Side, Hex)> {
+        self.take_timed_queue_failure()
+            .map(|(_, side, hex)| (side, hex))
+    }
+    /// A stable game-time identity lets online clients deduplicate a notice
+    /// when a room sends the same failure in multiple private snapshots.
+    pub(crate) fn take_timed_queue_failure(&mut self) -> Option<(u64, Side, Hex)> {
+        let failure = self.queue_failures.pop();
+        self.queue_failures.clear();
+        failure
+    }
+    pub fn submit(&mut self, id: u64, mv: Move) -> Result<(), Rejection> {
+        let MovePlan {
+            mv,
+            route,
+            duration,
+        } = self.plan(id, mv)?;
         let mut previous = point(mv.from);
         let mut length = 0.;
         for &h in &route {
@@ -603,11 +811,6 @@ impl Game {
             length += distance(previous, p);
             previous = p;
         }
-        let duration = match u.piece.kind {
-            Kind::King => 0.8,
-            Kind::Knight => 1.2,
-            _ => route.len() as f64 * 1.2,
-        };
         let u = self.units.iter_mut().find(|u| u.id == id).unwrap();
         u.route = route;
         u.goal = Some(mv.to);
@@ -632,20 +835,50 @@ impl Game {
             return;
         }
         let target = self.now.saturating_add(ms);
-        while self.simulated.saturating_add(STEP) <= target {
+        while target - self.simulated >= STEP {
+            // With no movers or pending plans, only the quiet-draw boundary can
+            // change an idle board. Skip empty ticks, including the countdown.
+            if self
+                .units
+                .iter()
+                .all(|u| !u.marching() && u.queued.is_empty())
+            {
+                self.simulated = (target / STEP * STEP).min(self.last_progress + QUIET);
+                self.now = self.simulated;
+                self.refresh_outcome();
+                if self.outcome != Outcome::Playing {
+                    self.expire_events();
+                    return;
+                }
+                break;
+            }
             self.simulated += STEP;
             self.now = self.simulated;
-            if self.now > START_DELAY {
-                self.tick();
-            }
+            let promoted = if self.now > START_DELAY {
+                self.tick()
+            } else {
+                Vec::new()
+            };
             self.refresh_outcome();
             if self.outcome != Outcome::Playing {
+                self.expire_events();
                 return;
             }
+            self.continue_queues(&promoted);
         }
         self.now = target;
+        self.expire_events();
     }
-    fn tick(&mut self) {
+    fn expire_events(&mut self) {
+        let first = self
+            .recent
+            .partition_point(|event| self.now - event.at >= EVENT_WINDOW_MS);
+        if first > 0 {
+            self.recent.drain(..first);
+        }
+    }
+    fn tick(&mut self) -> Vec<u64> {
+        let log_start = self.moves.len();
         let snapshot = self.units.clone();
         let dt = STEP as f64 / 1000.;
         for u in &mut self.units {
@@ -659,13 +892,14 @@ impl Game {
                 }
             }
         }
-        let mut dead = BTreeSet::new();
-        let mut interceptions = vec![];
-        // Swept collision prevents a frame's movement from skipping a crossing.
+        let mut casualties = vec![None; snapshot.len()];
+        let mut captures = vec![];
+        // Compare all moving contacts against the same snapshot. Sweeping
+        // prevents a tick's movement from skipping a crossing.
         for i in 0..snapshot.len() {
             for j in i + 1..snapshot.len() {
                 let (a, b) = (&snapshot[i], &snapshot[j]);
-                if a.piece.side == b.piece.side {
+                if a.piece.side == b.piece.side || (!a.marching() && !b.marching()) {
                     continue;
                 }
                 let (pa, pb) = (self.units[i].pos(), self.units[j].pos());
@@ -685,53 +919,68 @@ impl Game {
                         if a.airborne() || b.airborne() {
                             continue;
                         }
-                        dead.insert(a.id);
-                        dead.insert(b.id);
+                        for (victim, own, rival) in [(i, a, b), (j, b, a)] {
+                            let power = rival.piece.kind.power();
+                            match power.cmp(&own.piece.kind.power()) {
+                                std::cmp::Ordering::Less => {}
+                                std::cmp::Ordering::Equal => {
+                                    casualties[victim].get_or_insert(EventKind::Interception);
+                                }
+                                std::cmp::Ordering::Greater => {
+                                    // Attribute one loss to the strongest opponent;
+                                    // pair order breaks a tie between equally strong rivals.
+                                    if !matches!(casualties[victim], Some(EventKind::Overpowered(kind)) if kind.power() >= power)
+                                    {
+                                        casualties[victim] =
+                                            Some(EventKind::Overpowered(rival.piece.kind));
+                                    }
+                                }
+                            }
+                        }
                     }
                     (true, false)
                         if a.route.front() == Some(&b.anchor)
                             && distance(pa, point(b.anchor)) < 0.00001 =>
                     {
-                        dead.insert(b.id);
-                        interceptions.push((a.id, b.anchor));
+                        captures.push((i, j));
                     }
                     (false, true)
                         if b.route.front() == Some(&a.anchor)
                             && distance(pb, point(a.anchor)) < 0.00001 =>
                     {
-                        dead.insert(a.id);
-                        interceptions.push((b.id, a.anchor));
+                        captures.push((j, i));
                     }
                     _ => {}
                 }
             }
         }
-        // A capture completes at the occupied waypoint, never at a sprite's edge.
+        // Only a survivor can complete a capture at the occupied waypoint.
         // A newly arrived blocker stops a slide rather than being passed through.
-        for (id, h) in interceptions {
-            if let Some(u) = self.units.iter_mut().find(|u| u.id == id) {
-                u.route = VecDeque::from([h]);
-                u.goal = Some(h);
+        for (attacker, victim) in captures {
+            if casualties[attacker].is_none() {
+                casualties[victim] = Some(EventKind::Capture);
+                let h = snapshot[victim].anchor;
+                self.units[attacker].route.truncate(1);
+                self.units[attacker].goal = Some(h);
             }
         }
-        for (u, moved) in snapshot.iter().zip(&self.units) {
-            if dead.contains(&u.id) {
-                self.losses[index(u.piece.side)] += 1;
-                self.last_progress = self.now;
-                self.moves.push(format!(
-                    "{} {} {} {}",
-                    u.piece.side.name(),
-                    u.piece.kind.name(),
-                    if u.marching() {
-                        "intercepted near"
-                    } else {
-                        "captured at"
-                    },
-                    moved.tile().label()
-                ));
+        let mut casualties = casualties.into_iter();
+        self.units.retain(|u| {
+            let Some(kind) = casualties.next().unwrap() else {
+                return true;
+            };
+            self.losses[index(u.piece.side)] += 1;
+            self.last_progress = self.now;
+            BoardEvent {
+                at: self.now,
+                tile: u.tile(),
+                kind,
+                piece: u.piece,
             }
-        }
-        self.units.retain(|u| !dead.contains(&u.id));
+            .record(&mut self.moves, &mut self.recent);
+            false
+        });
+        let mut promoted = Vec::new();
         for u in &mut self.units {
             if let Some(&next) = u.route.front()
                 && distance(u.pos(), point(next)) < 0.00001
@@ -748,20 +997,38 @@ impl Game {
                         && !u.anchor.add(u.piece.side.forward()).on_board()
                     {
                         u.piece.kind = u.promotion;
-                        self.moves.push(format!(
-                            "{} promoted at {}",
-                            u.piece.side.name(),
-                            u.anchor.label()
-                        ));
+                        if !u.queued.is_empty() {
+                            promoted.push(u.id);
+                        }
+                        BoardEvent {
+                            at: self.now,
+                            tile: u.anchor,
+                            kind: EventKind::Promotion,
+                            piece: u.piece,
+                        }
+                        .record(&mut self.moves, &mut self.recent);
                     }
-                    self.moves.push(format!(
-                        "{} {} arrived at {}",
-                        u.piece.side.name(),
-                        u.piece.kind.name(),
-                        u.anchor.label()
-                    ));
+                    BoardEvent {
+                        at: self.now,
+                        tile: u.anchor,
+                        kind: EventKind::Arrival,
+                        piece: u.piece,
+                    }
+                    .record(&mut self.moves, &mut self.recent);
                 }
             }
+        }
+        let logged = self.moves.len() - log_start;
+        if logged > 0 {
+            // Consider only this tick. Typed recent events mirror its log entries.
+            let offset = self
+                .recent
+                .iter()
+                .rev()
+                .take(logged)
+                .position(|event| event.kind != EventKind::Arrival)
+                .unwrap_or(0);
+            self.compact_history_index = Some(self.moves.len() - 1 - offset);
         }
         self.position.pieces = self
             .units
@@ -769,6 +1036,35 @@ impl Game {
             .filter(|u| !u.marching())
             .map(|u| (u.anchor, u.piece))
             .collect();
+        promoted
+    }
+    fn continue_queues(&mut self, promoted: &[u64]) {
+        // All landings and deaths have returned their power. Try unchanged-cost
+        // continuations before promoted ones can spend extra power. Within each
+        // group, original ID order keeps contested continuations deterministic.
+        for just_promoted in [false, true] {
+            for i in 0..self.units.len() {
+                let u = &self.units[i];
+                if !u.marching()
+                    && let Some(&next) = u.queued.first()
+                    && promoted.contains(&u.id) == just_promoted
+                {
+                    if self.submit(u.id, next).is_ok() {
+                        self.units[i].queued.remove(0);
+                    } else {
+                        let side = self.units[i].piece.side;
+                        self.queue_failures.retain(|(_, owner, _)| *owner != side);
+                        self.queue_failures.push((self.now, side, next.to));
+                        self.units[i].queued.clear();
+                    }
+                }
+            }
+        }
+    }
+    fn clear_queues(&mut self) {
+        for u in &mut self.units {
+            u.queued.clear();
+        }
     }
     fn refresh_outcome(&mut self) {
         let has = |s| {
@@ -777,21 +1073,30 @@ impl Game {
                 .any(|u| u.piece.side == s && u.piece.kind == Kind::King)
         };
         self.outcome = match (has(Side::White), has(Side::Black)) {
-            (false, false) => Outcome::Draw("Both kings captured simultaneously"),
+            (false, false) => Outcome::Draw(DRAW_KINGS),
             (false, true) => Outcome::KingCaptured(Side::Black),
             (true, false) => Outcome::KingCaptured(Side::White),
-            _ if self.now >= self.last_progress + QUIET => {
-                Outcome::Draw("3 minutes without a capture or pawn advance")
-            }
+            _ if self.now >= self.last_progress + QUIET => Outcome::Draw(DRAW_QUIET),
             _ => Outcome::Playing,
         };
+        if self.outcome != Outcome::Playing {
+            self.clear_queues();
+        }
     }
     pub fn resign(&mut self, side: Side) {
         if self.outcome == Outcome::Playing {
             self.outcome = Outcome::Resigned(side.other());
+            self.clear_queues();
         }
     }
-    /// Easy voluntarily uses one slot and short, varied legal moves without tactical scoring.
+    fn affordable_orders(&self, side: Side) -> impl Iterator<Item = (u64, Move)> + '_ {
+        let free = self.power_free(side);
+        self.units
+            .iter()
+            .filter(move |u| u.piece.side == side && !u.marching() && u.piece.kind.power() <= free)
+            .flat_map(|u| self.legal_from(u.id).into_iter().map(move |m| (u.id, m)))
+    }
+    /// Easy voluntarily uses one mover and short, varied legal moves without tactical scoring.
     /// Normal and Hard share the tactical policy; their reaction cadence differs.
     pub fn cpu_move(&self, side: Side, level: CpuLevel) -> Option<(u64, Move)> {
         if level != CpuLevel::Easy {
@@ -801,10 +1106,7 @@ impl Game {
             return None;
         }
         let choices: Vec<_> = self
-            .units
-            .iter()
-            .filter(|u| u.piece.side == side && !u.marching())
-            .flat_map(|u| self.legal_from(u.id).into_iter().map(move |m| (u.id, m)))
+            .affordable_orders(side)
             .filter(|(_, m)| m.from.distance(m.to) <= 2)
             .collect();
         if choices.is_empty() {
@@ -815,56 +1117,49 @@ impl Game {
         Some(choices[choice as usize])
     }
     pub fn ai_move(&self, side: Side) -> Option<(u64, Move)> {
-        if self.now < START_DELAY
-            || self.outcome != Outcome::Playing
-            || self.active(side) >= MOVE_LIMIT
-        {
+        if self.now < START_DELAY || self.outcome != Outcome::Playing {
             return None;
         }
-        self.units
-            .iter()
-            .filter(|u| u.piece.side == side && !u.marching())
-            .flat_map(|u| self.legal_from(u.id).into_iter().map(move |m| (u.id, m)))
-            .max_by_key(|(_, m)| {
-                let piece = self.position.pieces[&m.from];
-                let mut next = self.position.clone();
-                next.pieces.remove(&m.from);
-                next.pieces.insert(m.to, piece);
-                let capture = self
-                    .units
-                    .iter()
-                    .filter(|u| !u.marching() && u.anchor == m.to)
-                    .map(|u| u.piece.kind.value())
-                    .sum::<i32>();
-                if self
-                    .position
-                    .pieces
-                    .get(&m.to)
-                    .is_some_and(|p| p.kind == Kind::King)
-                {
-                    return i32::MAX / 2;
-                }
-                let danger = if next.attacked(m.to, side.other()) {
-                    piece.kind.value() / 2
-                } else {
-                    0
-                };
-                let incoming = next.pieces.iter().any(|(&h, p)| {
-                    p.side == side && p.kind == Kind::King && self.committed_threat_at(side, h)
-                });
-                let safety = if next.in_check(side) || incoming {
-                    -20000
-                } else {
-                    0
-                };
-                let variety = (m.from.q * 17
-                    + m.from.r * 31
-                    + m.to.q * 43
-                    + m.to.r * 13
-                    + self.moves.len() as i32 * 7)
-                    .rem_euclid(23);
-                capture - danger + safety + variety + m.promotion.map_or(0, |k| k.value() - 100)
-            })
+        self.affordable_orders(side).max_by_key(|(_, m)| {
+            let piece = self.position.pieces[&m.from];
+            let mut next = self.position.clone();
+            next.pieces.remove(&m.from);
+            next.pieces.insert(m.to, piece);
+            let capture = self
+                .units
+                .iter()
+                .filter(|u| !u.marching() && u.anchor == m.to)
+                .map(|u| u.piece.kind.value())
+                .sum::<i32>();
+            if self
+                .position
+                .pieces
+                .get(&m.to)
+                .is_some_and(|p| p.kind == Kind::King)
+            {
+                return i32::MAX / 2;
+            }
+            let danger = if next.attacked(m.to, side.other()) {
+                piece.kind.value() / 2
+            } else {
+                0
+            };
+            let incoming = next.pieces.iter().any(|(&h, p)| {
+                p.side == side && p.kind == Kind::King && self.committed_threat_at(side, h)
+            });
+            let safety = if next.in_check(side) || incoming {
+                -20000
+            } else {
+                0
+            };
+            let variety = (m.from.q * 17
+                + m.from.r * 31
+                + m.to.q * 43
+                + m.to.r * 13
+                + self.moves.len() as i32 * 7)
+                .rem_euclid(23);
+            capture - danger + safety + variety + m.promotion.map_or(0, |k| k.value() - 100)
+        })
     }
 }
 
@@ -924,7 +1219,7 @@ mod tests {
             .collect()
     }
     #[test]
-    fn easy_cpu_commits_only_one_legal_move_while_harder_levels_can_use_two() {
+    fn easy_cpu_uses_one_mover_while_harder_levels_use_remaining_power() {
         let mut g = Game::default();
         assert!(g.cpu_move(Side::Black, CpuLevel::Easy).is_none());
         g.advance(START_DELAY);
@@ -941,32 +1236,74 @@ mod tests {
         assert!(g.cpu_move(Side::Black, CpuLevel::Easy).is_none());
     }
     #[test]
-    fn two_slots_are_independent_and_a_thousand_third_orders_are_rejected() {
+    fn each_side_can_move_six_pawns_but_not_seven_and_landing_refunds_power() {
         let mut g = Game::default();
+        assert_eq!(g.power_free(Side::White), 6); // Capacity is independent of the countdown.
         assert_eq!(
             command(&mut g, Side::White, (0, 4), (0, 3)),
             Err(Rejection::Countdown)
         );
         g.advance(START_DELAY);
-        command(&mut g, Side::White, (0, 4), (0, 3)).unwrap();
-        command(&mut g, Side::White, (1, 3), (1, 2)).unwrap();
+        for q in -3..=2 {
+            let r = 4 - q.max(0);
+            command(&mut g, Side::White, (q, r), (q, r - 1)).unwrap();
+        }
         let before = state(&g);
         for _ in 0..1000 {
             assert_eq!(
-                command(&mut g, Side::White, (-3, 5), (-5, 5)),
+                command(&mut g, Side::White, (-4, 4), (-4, 3)),
                 Err(Rejection::Full)
             );
         }
         assert_eq!(state(&g), before);
-        assert_eq!(g.active(Side::White), 2);
-        command(&mut g, Side::Black, (0, -4), (0, -3)).unwrap();
-        command(&mut g, Side::Black, (-1, -3), (-1, -2)).unwrap();
-        assert_eq!(g.orders().len(), 4);
+        assert_eq!(g.active(Side::White), 6);
+        assert_eq!(g.power_used(Side::White), 6);
+        assert_eq!(g.power_free(Side::White), 0);
+        assert_eq!(g.power_free(Side::Black), 6);
+        for q in -3..=2 {
+            let r = 4 - q.max(0);
+            command(&mut g, Side::Black, (-q, -r), (-q, 1 - r)).unwrap();
+        }
+        assert_eq!(g.orders().len(), 12);
+        assert_eq!(g.power_used(Side::Black), 6);
         g.advance(1199);
-        assert_eq!(g.active(Side::White), 2);
+        assert_eq!(g.power_free(Side::White), 0);
+        assert_eq!(g.power_free(Side::Black), 0);
         g.advance(1);
         assert_eq!(g.active(Side::White), 0);
-        command(&mut g, Side::White, (0, 3), (0, 2)).unwrap(); // No post-move cooldown.
+        assert_eq!(g.active(Side::Black), 0);
+        assert_eq!(g.power_free(Side::White), 6);
+        assert_eq!(g.power_free(Side::Black), 6);
+        command(&mut g, Side::White, (0, 3), (0, 2)).unwrap(); // No cooldown.
+    }
+    #[test]
+    fn an_unaffordable_capture_is_still_geometric_and_ai_ranks_only_affordable_orders() {
+        let mut g = fixture(&[
+            (0, -4, Side::White, Kind::Queen),
+            (3, 0, Side::White, Kind::Rook),
+            (2, 1, Side::White, Kind::Bishop),
+            (-2, 1, Side::White, Kind::Pawn),
+        ]);
+        let capture = mv((0, -4), (0, -5));
+        let queen = id(&g, Side::White, capture.from);
+        let pawn = id(&g, Side::White, Hex::new(-2, 1));
+        assert_eq!(g.ai_move(Side::White), Some((queen, capture)));
+        command(&mut g, Side::White, (3, 0), (3, -2)).unwrap();
+        command(&mut g, Side::White, (2, 1), (2, 2)).unwrap();
+        assert_eq!(g.power_free(Side::White), 1);
+        assert!(g.legal_from(queen).contains(&capture));
+        assert!(g.targets(queen).contains(&capture));
+        assert_eq!(g.preview(queen, capture), None);
+        assert_eq!(g.submit(queen, capture), Err(Rejection::Full));
+        for level in [CpuLevel::Normal, CpuLevel::Hard] {
+            let (mover, next) = g.cpu_move(Side::White, level).unwrap();
+            assert_eq!(mover, pawn);
+            assert!(g.preview(mover, next).is_some());
+        }
+        let (mover, next) = g.ai_move(Side::White).unwrap();
+        g.submit(mover, next).unwrap();
+        assert_eq!(g.power_free(Side::White), 0);
+        assert_eq!(g.ai_move(Side::White), None);
     }
     #[test]
     fn commitment_cannot_be_cancelled_or_redirected_by_spam() {
@@ -995,6 +1332,227 @@ mod tests {
         }
         assert_eq!(state(&a), state(&b));
         assert_eq!(a.orders()[0].mv.to, Hex::new(0, 0));
+    }
+    #[test]
+    fn queue_edits_are_bounded_and_do_not_change_the_committed_leg() {
+        let mut g = fixture(&[(0, 0, Side::White, Kind::Rook)]);
+        let first = mv((0, 0), (2, 0));
+        let back = mv((2, 0), (0, 0));
+        let onward = mv((0, 0), (0, -1));
+        let mover = id(&g, Side::White, first.from);
+        assert_eq!(g.targets(mover), g.legal_from(mover));
+        assert_eq!(g.enqueue(mover, first), Err(Rejection::Illegal));
+        assert!(!g.truncate_queue(mover, 0));
+        g.submit(mover, first).unwrap();
+        g.advance(1200); // The mover's physical anchor is now (1, 0).
+        let before = state(&g);
+        let eta = g.unit(mover).unwrap().remaining_ms();
+        assert!(g.legal_from(mover).is_empty());
+        assert_eq!(g.enqueue(mover, first), Err(Rejection::Illegal));
+        assert!(g.targets(mover).contains(&back));
+        assert_eq!(
+            g.preview(mover, back),
+            Some((vec![Hex::new(1, 0), back.to], 2400))
+        );
+        g.enqueue(mover, back).unwrap();
+        assert!(g.targets(mover).contains(&onward));
+        assert_eq!(g.preview(mover, onward), Some((vec![onward.to], 1200)));
+        g.enqueue(mover, onward).unwrap();
+        assert_eq!(g.unit(mover).unwrap().queued(), &[back, onward]);
+        assert_eq!(
+            g.enqueue(mover, mv((0, -1), (0, -2))),
+            Err(Rejection::Committed)
+        );
+        assert!(g.targets(mover).is_empty());
+        assert_eq!(g.preview(mover, mv((0, -1), (0, -2))), None);
+        assert_eq!(
+            g.submit(mover, mv((1, 0), (1, 1))),
+            Err(Rejection::Committed)
+        );
+        assert!(!g.truncate_queue(mover, QUEUE_LIMIT));
+        assert!(g.truncate_queue(mover, 1));
+        assert_eq!(g.unit(mover).unwrap().queued(), &[back]);
+        assert!(g.truncate_queue(mover, 0));
+        assert!(g.unit(mover).unwrap().queued().is_empty());
+        assert_eq!(state(&g), before);
+        let u = g.unit(mover).unwrap();
+        assert_eq!((u.goal, u.remaining_ms()), (Some(first.to), eta));
+        g.advance(6000);
+        assert_eq!(g.unit(mover).unwrap().anchor, first.to);
+        assert_eq!(g.active(Side::White), 0);
+        assert_eq!(g.enqueue(mover, back), Err(Rejection::Illegal));
+        assert_eq!(g.take_queue_failure(), None);
+    }
+    #[test]
+    fn queueing_requires_a_committed_piece_in_active_play() {
+        let mut g = Game::default();
+        let first = mv((0, 4), (0, 3));
+        let next = mv((0, 3), (0, 2));
+        let mover = id(&g, Side::White, first.from);
+        assert!(g.targets(mover).contains(&first)); // Allow opening preselection.
+        assert_eq!(g.enqueue(mover, first), Err(Rejection::Countdown));
+        g.advance(START_DELAY);
+        g.submit(mover, first).unwrap();
+        g.enqueue(mover, next).unwrap();
+        g.resign(Side::Black);
+        g.advance(10_000);
+        let u = g.unit(mover).unwrap();
+        assert_eq!(u.goal, Some(first.to));
+        assert!(u.queued().is_empty());
+        assert!(g.targets(mover).is_empty());
+        assert_eq!(g.preview(mover, next), None);
+        assert_eq!(g.enqueue(mover, next), Err(Rejection::Finished));
+        assert!(!g.truncate_queue(mover, 0));
+    }
+    #[test]
+    fn projected_captures_clear_previously_occupied_tiles_on_return() {
+        let mut g = fixture(&[
+            (0, 0, Side::White, Kind::Rook),
+            (2, 0, Side::Black, Kind::Pawn),
+            (2, 2, Side::Black, Kind::Pawn),
+        ]);
+        let first = mv((0, 0), (2, 0));
+        let second = mv((2, 0), (2, 2));
+        let back = mv((2, 2), (2, -2));
+        let mover = id(&g, Side::White, first.from);
+        g.submit(mover, first).unwrap();
+        g.enqueue(mover, second).unwrap();
+        assert!(g.targets(mover).contains(&back));
+        assert_eq!(
+            g.preview(mover, back),
+            Some(((-2..2).rev().map(|r| Hex::new(2, r)).collect(), 4800))
+        );
+        g.enqueue(mover, back).unwrap();
+        assert_eq!(g.captured_count(Side::Black), 0);
+        g.advance(9600);
+        assert_eq!(g.captured_count(Side::Black), 2);
+        assert_eq!(g.unit(mover).unwrap().anchor, back.to);
+        assert_eq!(g.take_queue_failure(), None);
+    }
+    #[test]
+    fn simultaneous_continuations_reserve_lanes_in_unit_id_order() {
+        for reverse in [false, true] {
+            let mut g = fixture(&[
+                (-2, 0, Side::White, Kind::Rook),
+                (0, -2, Side::White, Kind::Rook),
+            ]);
+            let first = mv((-2, 0), (-1, 0));
+            let second = mv((0, -2), (0, -1));
+            let a = id(&g, Side::White, first.from);
+            let b = id(&g, Side::White, second.from);
+            let mut plans = [
+                (a, first, mv((-1, 0), (0, 0))),
+                (b, second, mv((0, -1), (0, 0))),
+            ];
+            if reverse {
+                plans.reverse();
+            }
+            for (id, first, _) in plans {
+                g.submit(id, first).unwrap();
+            }
+            for (id, _, next) in plans {
+                assert_eq!(g.active(Side::White), 2);
+                assert_eq!(g.power_free(Side::White), 0);
+                assert!(g.targets(id).contains(&next));
+                assert!(g.preview(id, next).is_some());
+                g.enqueue(id, next).unwrap();
+            }
+            g.enqueue(b, mv((0, 0), (0, 1))).unwrap();
+            let idle = mv((0, 5), (0, 4));
+            let king = id(&g, Side::White, idle.from);
+            assert!(g.targets(king).contains(&idle));
+            assert_eq!(g.enqueue(king, idle), Err(Rejection::Illegal));
+            assert_eq!(g.submit(king, idle), Err(Rejection::Full));
+            g.advance(1200);
+            assert_eq!(g.unit(a).unwrap().goal, Some(Hex::new(0, 0)));
+            assert_eq!(g.unit(a).unwrap().remaining_ms(), 1200);
+            assert_eq!(g.unit(b).unwrap().anchor, second.to);
+            assert!(!g.unit(b).unwrap().marching());
+            assert!(g.unit(b).unwrap().queued().is_empty());
+            assert_eq!(g.take_queue_failure(), Some((Side::White, Hex::new(0, 0))));
+            assert_eq!(g.take_queue_failure(), None);
+        }
+    }
+    #[test]
+    fn continuation_targets_the_same_tile_whether_an_enemy_leaves_or_arrives() {
+        for enemy_arrives in [false, true] {
+            let (origin, destination) = if enemy_arrives {
+                ((2, -1), (2, 0))
+            } else {
+                ((2, 0), (2, 1))
+            };
+            let mut g = fixture(&[
+                (0, 0, Side::White, Kind::Rook),
+                (origin.0, origin.1, Side::Black, Kind::Pawn),
+            ]);
+            let first = mv((0, 0), (1, 0));
+            let next = mv((1, 0), (2, 0));
+            let mover = id(&g, Side::White, first.from);
+            g.submit(mover, first).unwrap();
+            g.enqueue(mover, next).unwrap();
+            command(&mut g, Side::Black, origin, destination).unwrap();
+            g.advance(1200);
+            assert_eq!(g.unit(mover).unwrap().goal, Some(next.to));
+            assert_eq!(g.captured_count(Side::Black), 0);
+            g.advance(1200);
+            assert_eq!(g.unit(mover).unwrap().anchor, next.to);
+            assert_eq!(g.captured_count(Side::Black), usize::from(enemy_arrives));
+            assert_eq!(g.take_queue_failure(), None);
+        }
+    }
+    #[test]
+    fn continuation_recomputes_a_bishop_bend_after_simultaneous_landings() {
+        let mut g = fixture(&[
+            (0, 0, Side::White, Kind::Bishop),
+            (3, 1, Side::White, Kind::Knight),
+        ]);
+        let first = mv((0, 0), (0, 1));
+        let next = mv((0, 1), (1, 2));
+        let bishop = id(&g, Side::White, first.from);
+        g.submit(bishop, first).unwrap();
+        assert_eq!(
+            g.preview(bishop, next),
+            Some((vec![Hex::new(1, 1), next.to], 2400))
+        );
+        g.enqueue(bishop, next).unwrap();
+        command(&mut g, Side::White, (3, 1), (1, 1)).unwrap();
+        g.advance(1200);
+        assert_eq!(
+            g.unit(bishop).unwrap().waypoints().collect::<Vec<_>>(),
+            [Hex::new(0, 2), next.to]
+        );
+        g.advance(2400);
+        assert_eq!(g.unit(bishop).unwrap().anchor, next.to);
+        assert_eq!(g.take_queue_failure(), None);
+    }
+    #[test]
+    fn newly_blocked_destination_or_path_discards_the_entire_queue() {
+        // Friendly occupancy blocks the destination; an enemy on an interior
+        // waypoint blocks the path but must not be used as a new destination.
+        for (r, side) in [(-3, Side::White), (-2, Side::Black)] {
+            let mut g = fixture(&[(0, 0, Side::White, Kind::Rook), (4, r, side, Kind::Knight)]);
+            let first = mv((0, 0), (2, 0));
+            let next = mv((2, 0), (2, -3));
+            let rook = id(&g, Side::White, first.from);
+            g.submit(rook, first).unwrap();
+            g.enqueue(rook, next).unwrap();
+            g.enqueue(rook, mv((2, -3), (1, -3))).unwrap();
+            command(&mut g, side, (4, r), (2, r)).unwrap();
+            g.advance(1200);
+            assert_eq!(g.unit(rook).unwrap().queued().len(), 2);
+            assert_eq!(g.take_queue_failure(), None);
+            g.advance(1200);
+            let u = g.unit(rook).unwrap();
+            assert_eq!(u.anchor, first.to);
+            assert!(!u.marching());
+            assert!(u.queued().is_empty());
+            assert_eq!(g.take_queue_failure(), Some((Side::White, next.to)));
+            command(&mut g, side, (2, r), (4, r)).unwrap();
+            g.advance(6000);
+            assert_eq!(g.unit(rook).unwrap().anchor, first.to);
+            assert_eq!(g.losses, [0, 0]);
+            assert_eq!(g.take_queue_failure(), None);
+        }
     }
     #[test]
     fn adjacent_idle_pieces_do_not_fight_or_move_automatically() {
@@ -1052,14 +1610,15 @@ mod tests {
     #[test]
     fn every_piece_has_its_own_chess_geometry() {
         let center = Hex::new(0, 0);
-        for (kind, count) in [
-            (Kind::King, 6),
-            (Kind::Pawn, 3),
-            (Kind::Bishop, 18),
-            (Kind::Knight, 12),
-            (Kind::Rook, 30),
-            (Kind::Queen, 36),
+        for (kind, count, power) in [
+            (Kind::King, 6, 2),
+            (Kind::Pawn, 3, 1),
+            (Kind::Bishop, 18, 2),
+            (Kind::Knight, 12, 2),
+            (Kind::Rook, 30, 3),
+            (Kind::Queen, 36, 4),
         ] {
+            assert_eq!(kind.power(), power);
             let p = Position {
                 pieces: [(
                     center,
@@ -1084,19 +1643,66 @@ mod tests {
         }
     }
     #[test]
-    fn captures_complete_at_landing_and_never_free_a_slot_early() {
+    fn a_pawn_captures_a_stationary_queen_only_at_the_occupied_waypoint() {
+        let mut g = fixture(&[
+            (0, 0, Side::White, Kind::Pawn),
+            (0, -1, Side::Black, Kind::Queen),
+        ]);
+        command(&mut g, Side::White, (0, 0), (0, -1)).unwrap();
+        g.advance(1199);
+        assert_eq!(g.captured_count(Side::Black), 0);
+        assert_eq!(g.power_free(Side::White), 5);
+        g.advance(1);
+        assert_eq!(g.captured_count(Side::Black), 1);
+        assert_eq!(g.power_free(Side::White), 6);
+        assert_eq!(g.position.pieces[&Hex::new(0, -1)].kind, Kind::Pawn);
+        let event = g.recent_events().next().unwrap();
+        assert_eq!(event.kind, EventKind::Capture);
+        assert_eq!(event.piece.kind, Kind::Queen);
+        command(&mut g, Side::White, (0, -1), (0, -2)).unwrap();
+    }
+    #[test]
+    fn resolved_events_share_the_game_clock_and_age_out_without_trimming_the_log() {
         let mut g = fixture(&[
             (0, 0, Side::White, Kind::Rook),
             (1, 0, Side::Black, Kind::Pawn),
+            (2, 0, Side::White, Kind::Pawn),
         ]);
         command(&mut g, Side::White, (0, 0), (1, 0)).unwrap();
-        g.advance(700);
-        assert_eq!(g.captured_count(Side::Black), 0);
-        assert_eq!(g.active(Side::White), 1);
-        g.advance(500);
-        assert_eq!(g.active(Side::White), 0);
-        assert!(g.position.pieces.contains_key(&Hex::new(1, 0)));
-        command(&mut g, Side::White, (1, 0), (2, 0)).unwrap();
+        g.advance(1199);
+        assert_eq!(g.recent_events().count(), 0);
+        g.advance(1);
+        let captured = Hex::new(1, 0);
+        let landed_at = g.now();
+        assert_eq!(
+            g.recent_events()
+                .map(|event| (event.kind, event.tile, event.at))
+                .collect::<Vec<_>>(),
+            [
+                (EventKind::Capture, captured, landed_at),
+                (EventKind::Arrival, captured, landed_at)
+            ]
+        );
+        assert_eq!(g.compact_history_event(), Some(&g.moves[0]));
+        command(&mut g, Side::White, (2, 0), (2, -1)).unwrap();
+        g.advance(1200);
+        assert_eq!(
+            g.recent_events()
+                .map(BoardEvent::message)
+                .collect::<Vec<_>>(),
+            g.moves
+        );
+        assert_eq!(g.compact_history_event(), Some(&g.moves[2]));
+        g.advance(EVENT_WINDOW_MS - 1200 - 1);
+        assert_eq!(g.recent_events().count(), 3);
+        g.advance(1);
+        let event = g.recent_events().next().unwrap();
+        assert_eq!(g.recent_events().count(), 1);
+        assert_eq!((event.tile, event.at), (Hex::new(2, -1), landed_at + 1200));
+        g.advance(1200);
+        assert_eq!(g.recent_events().count(), 0);
+        assert_eq!(g.moves.len(), 3);
+        assert_eq!(g.compact_history_event(), Some(&g.moves[2]));
     }
     #[test]
     fn opposing_crossings_are_symmetric_and_dead_pieces_cannot_resurrect() {
@@ -1120,6 +1726,143 @@ mod tests {
             assert_eq!(g.units.len(), 2);
             assert!(g.orders().is_empty());
         }
+    }
+    #[test]
+    fn unequal_clashes_refund_only_the_loser_and_leave_the_winners_route_and_queue_unchanged() {
+        let extra = [
+            (1, 0, Side::Black, Kind::Rook),
+            (0, 1, Side::White, Kind::Pawn),
+        ];
+        let first = mv((1, 0), (-2, 0));
+        let next = mv((-2, 0), (-2, -1));
+        let third = mv((-2, -1), (-1, -1));
+        let mut unopposed = fixture(&extra);
+        let rook = id(&unopposed, Side::Black, first.from);
+        let pawn = id(&unopposed, Side::White, Hex::new(0, 1));
+        unopposed.submit(rook, first).unwrap();
+        unopposed.advance(1200);
+        let expected = unopposed.unit(rook).unwrap();
+        for reverse in [false, true] {
+            let mut g = fixture(&extra);
+            let mut orders = [(rook, first), (pawn, mv((0, 1), (0, 0)))];
+            if reverse {
+                orders.reverse();
+            }
+            for (id, order) in orders {
+                g.submit(id, order).unwrap();
+            }
+            g.enqueue(rook, next).unwrap();
+            g.enqueue(rook, third).unwrap();
+            g.enqueue(pawn, mv((0, 0), (0, -1))).unwrap();
+            assert_eq!(g.power_free(Side::White), 5);
+            assert_eq!(g.power_free(Side::Black), 3);
+            g.advance(1200);
+            assert_eq!(g.losses, [1, 0]);
+            assert!(g.unit(pawn).is_none());
+            assert_eq!(g.power_free(Side::White), 6);
+            assert_eq!(g.power_free(Side::Black), 3);
+            let u = g.unit(rook).unwrap();
+            assert_eq!((u.pos(), u.speed), (expected.pos(), expected.speed));
+            assert_eq!((u.goal, u.remaining_ms()), (Some(first.to), 2400));
+            assert!(u.waypoints().eq(expected.waypoints()));
+            assert_eq!(u.queued(), &[next, third]);
+            let events = g.recent_events().collect::<Vec<_>>();
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].kind, EventKind::Overpowered(Kind::Rook));
+            assert_eq!(events[0].piece.kind, Kind::Pawn);
+            assert_eq!(events[0].message(), "Black Rook beat White Pawn near f6");
+            assert_eq!(g.compact_history_event(), Some(&g.moves[0]));
+            g.advance(2400);
+            assert_eq!(g.unit(rook).unwrap().goal, Some(next.to));
+            assert_eq!(g.unit(rook).unwrap().queued(), &[third]);
+            assert_eq!(g.power_free(Side::Black), 3);
+            g.advance(2400);
+            assert_eq!(g.unit(rook).unwrap().anchor, third.to);
+            assert_eq!(g.power_free(Side::Black), 6);
+            assert_eq!(g.take_queue_failure(), None);
+        }
+    }
+    #[test]
+    fn equal_power_trades_even_between_different_ranks() {
+        let mut g = fixture(&[(1, -4, Side::White, Kind::Bishop)]);
+        command(&mut g, Side::White, (1, -4), (1, -5)).unwrap();
+        g.advance(400);
+        command(&mut g, Side::Black, (0, -5), (1, -5)).unwrap();
+        g.advance(800);
+        assert_eq!(g.losses, [1, 1]);
+        assert_eq!(g.power_free(Side::White), 6);
+        assert_eq!(g.power_free(Side::Black), 6);
+        assert_eq!(g.outcome, Outcome::KingCaptured(Side::White));
+        assert_eq!(g.recent_events().count(), 2);
+        assert!(g.recent_events().all(|e| e.kind == EventKind::Interception));
+    }
+    #[test]
+    fn losing_a_moving_king_to_a_stronger_piece_ends_the_game() {
+        let mut g = fixture(&[(1, -4, Side::White, Kind::Queen)]);
+        let queen = id(&g, Side::White, Hex::new(1, -4));
+        command(&mut g, Side::White, (1, -4), (1, -5)).unwrap();
+        g.advance(400);
+        command(&mut g, Side::Black, (0, -5), (1, -5)).unwrap();
+        g.advance(800);
+        assert_eq!(g.outcome, Outcome::KingCaptured(Side::White));
+        assert_eq!(g.losses, [0, 1]);
+        assert!(g.unit(queen).unwrap().marching());
+        let events: Vec<_> = g.recent_events().collect();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].piece.kind, Kind::King);
+        assert_eq!(events[0].kind, EventKind::Overpowered(Kind::Queen));
+        assert_eq!(g.power_free(Side::Black), 6);
+        assert_eq!(g.power_free(Side::White), 2);
+    }
+    #[test]
+    fn simultaneous_unequal_clashes_resolve_before_the_royal_result() {
+        let extra = [
+            (1, -4, Side::White, Kind::Queen),
+            (-1, 4, Side::Black, Kind::Rook),
+        ];
+        let mut a = fixture(&extra);
+        let mut b = fixture(&extra);
+        for (g, reverse) in [(&mut a, false), (&mut b, true)] {
+            let mut attacks = [
+                (Side::White, (1, -4), (1, -5)),
+                (Side::Black, (-1, 4), (-1, 5)),
+            ];
+            let mut escapes = [
+                (Side::Black, (0, -5), (1, -5)),
+                (Side::White, (0, 5), (-1, 5)),
+            ];
+            if reverse {
+                attacks.reverse();
+                escapes.reverse();
+            }
+            for (side, from, to) in attacks {
+                command(g, side, from, to).unwrap();
+            }
+            g.advance(400);
+            for (side, from, to) in escapes {
+                command(g, side, from, to).unwrap();
+            }
+        }
+        a.advance(800);
+        for _ in 0..160 {
+            b.advance(5);
+        }
+        assert_eq!(
+            a.outcome,
+            Outcome::Draw("Both kings captured simultaneously")
+        );
+        assert_eq!(a.outcome, b.outcome);
+        assert_eq!(a.losses, [1, 1]);
+        assert_eq!(a.power_used(Side::White), 4);
+        assert_eq!(a.power_used(Side::Black), 3);
+        let events: Vec<_> = a.recent_events().collect();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].at, events[1].at);
+        assert_eq!(events[0].kind, EventKind::Overpowered(Kind::Queen));
+        assert_eq!(events[1].kind, EventKind::Overpowered(Kind::Rook));
+        assert_eq!(state(&a), state(&b));
+        assert_eq!(a.now(), b.now());
+        assert!(a.recent_events().eq(b.recent_events()));
     }
     #[test]
     fn friendly_destinations_and_bishop_paths_are_reserved() {
@@ -1201,6 +1944,36 @@ mod tests {
             g.unit(id(&g, Side::White, Hex::new(0, 2))).unwrap().anchor,
             Hex::new(0, 2)
         );
+    }
+    #[test]
+    fn knights_ignore_moving_clashes_in_the_air_but_use_power_near_landing() {
+        let mut g = fixture(&[
+            (0, 0, Side::White, Kind::Knight),
+            (1, 1, Side::Black, Kind::Rook),
+        ]);
+        command(&mut g, Side::Black, (1, 1), (-1, 1)).unwrap();
+        g.advance(600);
+        command(&mut g, Side::White, (0, 0), (0, 2)).unwrap();
+        g.advance(600);
+        let knight = id(&g, Side::White, Hex::new(0, 0));
+        assert!(distance(g.unit(knight).unwrap().pos(), point(Hex::new(0, 1))) < 0.00001);
+        assert_eq!(g.losses, [0, 0]);
+        g.advance(1200);
+        assert_eq!(g.unit(knight).unwrap().anchor, Hex::new(0, 2));
+        assert_eq!(g.losses, [0, 0]);
+
+        let mut g = fixture(&[
+            (0, 0, Side::White, Kind::Knight),
+            (1, 2, Side::Black, Kind::Rook),
+        ]);
+        command(&mut g, Side::White, (0, 0), (0, 2)).unwrap();
+        command(&mut g, Side::Black, (1, 2), (0, 2)).unwrap();
+        g.advance(1200);
+        assert_eq!(g.losses, [1, 0]);
+        assert_eq!(g.position.pieces[&Hex::new(0, 2)].kind, Kind::Rook);
+        let event = g.recent_events().next().unwrap();
+        assert_eq!(event.kind, EventKind::Overpowered(Kind::Rook));
+        assert_eq!(event.piece.kind, Kind::Knight);
     }
     #[test]
     fn vacated_knight_origin_can_be_occupied_without_losing_identity() {
@@ -1316,26 +2089,231 @@ mod tests {
         assert_eq!(g.unit(mover).unwrap().promoting_to(), Some(Kind::Knight));
         g.advance(1200);
         assert_eq!(g.unit(mover).unwrap().piece.kind, Kind::Knight);
+        let events: Vec<_> = g.recent_events().collect();
+        assert_eq!(events[0].kind, EventKind::Promotion);
+        assert_eq!(events[0].tile, Hex::new(-2, -3));
+        assert_eq!(events[0].at, g.now());
+        assert!(events[0].message().contains("promoted to Knight"));
+        assert_eq!(g.moves[0], events[0].message());
+        assert_eq!(events[1].kind, EventKind::Arrival);
+        assert_eq!(g.compact_history_event(), Some(&g.moves[0]));
+        g.advance(EVENT_WINDOW_MS);
+        assert_eq!(g.recent_events().count(), 0);
+        assert_eq!(g.compact_history_event(), Some(&g.moves[0]));
     }
     #[test]
-    fn travel_times_follow_steps_and_piece_roles_exactly() {
-        for (kind, from, to, duration) in [
-            (Kind::King, (0, 5), (0, 4), 800),
-            (Kind::Knight, (0, 0), (2, 0), 1200),
-            (Kind::Pawn, (0, 0), (0, -1), 1200),
-            (Kind::Bishop, (0, 0), (1, 1), 2400),
-            (Kind::Rook, (0, 0), (3, 0), 3600),
-            (Kind::Queen, (0, 0), (3, 0), 3600),
-        ] {
-            let extra = if kind == Kind::King {
-                vec![]
-            } else {
-                vec![(from.0, from.1, Side::White, kind)]
+    fn continuations_use_both_queued_and_committed_promotion_choices() {
+        for already_committed in [false, true] {
+            let mut g = fixture(&[(-2, -1, Side::White, Kind::Pawn)]);
+            let first = mv((-2, -1), (-2, -2));
+            let promote = Move {
+                promotion: Some(Kind::Knight),
+                ..mv((-2, -2), (-2, -3))
             };
+            let jump = mv((-2, -3), (0, -3));
+            let pawn = id(&g, Side::White, first.from);
+            g.submit(pawn, first).unwrap();
+            if already_committed {
+                g.advance(1200);
+                g.submit(pawn, promote).unwrap();
+            } else {
+                assert_eq!(
+                    g.enqueue(
+                        pawn,
+                        Move {
+                            promotion: Some(Kind::King),
+                            ..promote
+                        }
+                    ),
+                    Err(Rejection::Illegal)
+                );
+                assert!(g.targets(pawn).contains(&promote));
+                g.enqueue(pawn, promote).unwrap();
+                assert_eq!(g.unit(pawn).unwrap().promoting_to(), None);
+            }
+            assert_eq!(g.unit(pawn).unwrap().piece.kind, Kind::Pawn);
+            assert_eq!(g.unit(pawn).unwrap().planned_piece().kind, Kind::Knight);
+            assert!(g.targets(pawn).contains(&jump));
+            assert_eq!(g.preview(pawn, jump), Some((vec![jump.to], 1200)));
+            g.enqueue(pawn, jump).unwrap();
+            g.set_promotion(Side::White, Kind::Queen);
+            if !already_committed {
+                g.advance(1200);
+            }
+            assert_eq!(g.unit(pawn).unwrap().promoting_to(), Some(Kind::Knight));
+            assert_eq!(g.unit(pawn).unwrap().queued(), &[jump]);
+            g.advance(1200);
+            assert_eq!(g.unit(pawn).unwrap().piece.kind, Kind::Knight);
+            assert_eq!(g.unit(pawn).unwrap().goal, Some(jump.to));
+            let promoted: Vec<_> = g
+                .recent_events()
+                .filter(|e| e.kind == EventKind::Promotion)
+                .collect();
+            assert_eq!(promoted.len(), 1);
+            assert_eq!((promoted[0].tile, promoted[0].at), (promote.to, g.now()));
+            g.advance(1200);
+            assert_eq!(g.unit(pawn).unwrap().anchor, jump.to);
+            assert_eq!(g.take_queue_failure(), None);
+        }
+    }
+    #[test]
+    fn a_promoting_pawn_still_clashes_as_a_pawn_before_landing() {
+        let mut g = fixture(&[
+            (-2, -2, Side::White, Kind::Pawn),
+            (-1, -3, Side::Black, Kind::Bishop),
+        ]);
+        let pawn = id(&g, Side::White, Hex::new(-2, -2));
+        command(&mut g, Side::White, (-2, -2), (-2, -3)).unwrap();
+        assert_eq!(g.unit(pawn).unwrap().promoting_to(), Some(Kind::Queen));
+        command(&mut g, Side::Black, (-1, -3), (-2, -3)).unwrap();
+        g.advance(1200);
+        assert!(g.unit(pawn).is_none());
+        assert_eq!(g.position.pieces[&Hex::new(-2, -3)].kind, Kind::Bishop);
+        let events: Vec<_> = g.recent_events().collect();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].kind, EventKind::Overpowered(Kind::Bishop));
+        assert_eq!(events[0].piece.kind, Kind::Pawn);
+        assert_eq!(events[1].kind, EventKind::Arrival);
+    }
+    #[test]
+    fn promotion_changes_the_cost_only_when_the_next_leg_starts() {
+        for (kind, continues) in [(Kind::Bishop, true), (Kind::Rook, false)] {
+            let mut g = fixture(&[
+                (-2, -2, Side::White, Kind::Pawn),
+                (3, -2, Side::White, kind),
+            ]);
+            let promote = mv((-2, -2), (-2, -3));
+            let next = mv((-2, -3), (-1, -3));
+            let pawn = id(&g, Side::White, promote.from);
+            command(&mut g, Side::White, (3, -2), (3, 0)).unwrap();
+            g.submit(pawn, promote).unwrap();
+            assert_eq!(g.unit(pawn).unwrap().promoting_to(), Some(Kind::Queen));
+            assert_eq!(g.power_used(Side::White), 1 + kind.power());
+            assert!(g.preview(pawn, next).is_some());
+            g.enqueue(pawn, next).unwrap();
+            g.enqueue(pawn, mv((-1, -3), (-1, -2))).unwrap();
+            assert_eq!(g.power_used(Side::White), 1 + kind.power());
+            g.advance(1200);
+            let u = g.unit(pawn).unwrap();
+            assert_eq!(u.piece.kind, Kind::Queen);
+            assert_eq!(u.anchor, promote.to);
+            if continues {
+                assert_eq!(u.goal, Some(next.to));
+                assert_eq!(u.queued().len(), 1);
+                assert_eq!(g.power_used(Side::White), 6);
+                assert_eq!(g.take_queue_failure(), None);
+            } else {
+                assert!(!u.marching());
+                assert!(u.queued().is_empty());
+                assert_eq!(g.power_used(Side::White), 3);
+                assert_eq!(g.take_queue_failure(), Some((Side::White, next.to)));
+                g.advance(1200);
+                assert!(!g.unit(pawn).unwrap().marching()); // No automatic retry.
+                g.submit(pawn, next).unwrap();
+                assert_eq!(g.power_used(Side::White), 4);
+            }
+        }
+    }
+    #[test]
+    fn simultaneous_promotions_do_not_take_power_from_an_existing_continuation() {
+        for (first_kind, first_continues) in [(Kind::Queen, false), (Kind::Bishop, true)] {
+            for reverse in [false, true] {
+                let mut g = fixture(&[
+                    (-3, -1, Side::White, Kind::Pawn),
+                    (-2, -2, Side::White, Kind::Pawn),
+                    (2, 0, Side::White, Kind::Rook),
+                ]);
+                let mut plans = [
+                    (
+                        Move {
+                            promotion: Some(first_kind),
+                            ..mv((-3, -1), (-3, -2))
+                        },
+                        mv((-3, -2), (-3, -1)),
+                    ),
+                    (
+                        Move {
+                            promotion: Some(Kind::Knight),
+                            ..mv((-2, -2), (-2, -3))
+                        },
+                        mv((-2, -3), (0, -3)),
+                    ),
+                    (mv((2, 0), (3, 0)), mv((3, 0), (4, 0))),
+                ];
+                let [a, b, rook] = plans.map(|(first, _)| id(&g, Side::White, first.from));
+                assert!(a < b && b < rook);
+                if reverse {
+                    plans.reverse();
+                }
+                for (first, next) in plans {
+                    let mover = id(&g, Side::White, first.from);
+                    g.submit(mover, first).unwrap();
+                    g.enqueue(mover, next).unwrap();
+                }
+                assert_eq!(g.power_used(Side::White), 5);
+                g.advance(1200);
+                assert_eq!(g.unit(rook).unwrap().goal, Some(Hex::new(4, 0)));
+                assert_eq!(g.unit(a).unwrap().piece.kind, first_kind);
+                assert_eq!(g.unit(b).unwrap().piece.kind, Kind::Knight);
+                assert_eq!(g.unit(a).unwrap().marching(), first_continues);
+                assert_eq!(g.unit(b).unwrap().marching(), !first_continues);
+                assert_eq!(g.power_used(Side::White), 5);
+                let failed = if first_continues {
+                    Hex::new(0, -3)
+                } else {
+                    Hex::new(-3, -1)
+                };
+                assert_eq!(g.take_queue_failure(), Some((Side::White, failed)));
+            }
+        }
+    }
+    #[test]
+    fn previews_match_committed_waypoints_and_actual_arrivals() {
+        let ray: &[(i32, i32)] = &[(1, 0), (2, 0), (3, 0)];
+        for (kind, from, to, expected_route, duration) in [
+            (Kind::King, (0, 5), (0, 4), &[(0, 4)][..], 800),
+            (Kind::Knight, (0, 0), (2, 0), &[(2, 0)][..], 1200),
+            (Kind::Pawn, (0, 0), (0, -1), &[(0, -1)][..], 1200),
+            (Kind::Bishop, (0, 0), (1, 1), &[(0, 1), (1, 1)][..], 2400),
+            (Kind::Rook, (0, 0), (3, 0), ray, 3600),
+            (Kind::Queen, (0, 0), (3, 0), ray, 3600),
+        ] {
+            let mut extra = vec![];
+            if kind != Kind::King {
+                extra.push((from.0, from.1, Side::White, kind));
+            }
+            if kind == Kind::Bishop {
+                extra.push((1, 0, Side::White, Kind::Pawn)); // Force the other bend.
+            } else if kind == Kind::Queen {
+                extra.push((to.0, to.1, Side::Black, Kind::Pawn)); // Capture on arrival.
+            }
             let mut g = fixture(&extra);
-            let mover = id(&g, Side::White, Hex::new(from.0, from.1));
-            command(&mut g, Side::White, from, to).unwrap();
-            assert_eq!(g.unit(mover).unwrap().remaining_ms(), duration);
+            let mv = mv(from, to);
+            let mover = id(&g, Side::White, mv.from);
+            let before = state(&g);
+            let position = g.position.pieces.clone();
+            let (route, eta) = g.preview(mover, mv).unwrap();
+            assert_eq!(
+                route,
+                expected_route
+                    .iter()
+                    .map(|&(q, r)| Hex::new(q, r))
+                    .collect::<Vec<_>>(),
+                "{kind:?}"
+            );
+            assert_eq!(route.last(), Some(&mv.to));
+            assert_eq!(eta, duration);
+            assert_eq!(state(&g), before);
+            assert_eq!(g.position.pieces, position);
+            assert_eq!(g.now(), START_DELAY);
+            assert!(g.moves.is_empty());
+            assert_eq!(g.recent_events().count(), 0);
+
+            g.submit(mover, mv).unwrap();
+            let u = g.unit(mover).unwrap();
+            assert_eq!(u.waypoints().collect::<Vec<_>>(), route);
+            assert_eq!(u.remaining_ms(), eta);
+            assert!(g.preview(mover, mv).is_none());
             g.advance(duration - 20);
             assert_eq!(g.unit(mover).unwrap().remaining_ms(), 20);
             assert_eq!(g.active(Side::White), 1, "{kind:?}");
@@ -1346,39 +2324,109 @@ mod tests {
         }
     }
     #[test]
+    fn preview_respects_countdown_reservations_capacity_and_finish() {
+        let mut g = Game::default();
+        let first = mv((0, 4), (0, 3));
+        let first_id = id(&g, Side::White, first.from);
+        assert_eq!(g.preview(first_id, first), None);
+        g.advance(START_DELAY);
+        assert_eq!(g.preview(first_id, first), Some((vec![first.to], 1200)));
+        assert_eq!(g.preview(first_id, mv((0, 4), (0, 5))), None);
+        g.submit(first_id, first).unwrap();
+        let second = mv((1, 3), (1, 2));
+        let second_id = id(&g, Side::White, second.from);
+        assert_eq!(g.preview(second_id, mv((1, 3), (0, 3))), None);
+        g.submit(second_id, second).unwrap();
+        for q in [-4, -3, -2, 2] {
+            let r = 4 - q.max(0);
+            command(&mut g, Side::White, (q, r), (q, r - 1)).unwrap();
+        }
+        assert_eq!(g.power_free(Side::White), 0);
+        let third = mv((-1, 4), (-1, 3));
+        let third_id = id(&g, Side::White, third.from);
+        assert!(g.legal_from(third_id).contains(&third));
+        assert_eq!(g.preview(third_id, third), None);
+        g.advance(1200);
+        assert_eq!(g.preview(third_id, third), Some((vec![third.to], 1200)));
+        g.resign(Side::Black);
+        assert_eq!(g.preview(third_id, third), None);
+    }
+    #[test]
     fn winning_capture_leaves_the_attacker_landed_and_no_order_in_flight() {
         let mut g = fixture(&[(0, -4, Side::White, Kind::Queen)]);
         let queen = id(&g, Side::White, Hex::new(0, -4));
         command(&mut g, Side::White, (0, -4), (0, -5)).unwrap();
+        g.enqueue(queen, mv((0, -5), (1, -5))).unwrap();
         g.advance(1180);
         assert_eq!(g.outcome, Outcome::Playing);
         g.advance(20);
         assert_eq!(g.outcome, Outcome::KingCaptured(Side::White));
         assert_eq!(g.unit(queen).unwrap().pos(), point(Hex::new(0, -5)));
+        assert!(g.unit(queen).unwrap().queued().is_empty());
         assert_eq!(g.active(Side::White), 0);
         assert!(g.orders().is_empty());
+        assert_eq!(g.take_queue_failure(), None);
+        let resolved: Vec<_> = g.recent_events().copied().collect();
+        assert_eq!(resolved[0].kind, EventKind::Capture);
+        assert_eq!(resolved[0].at, g.now());
+        g.advance(2 * EVENT_WINDOW_MS);
+        assert_eq!(g.now(), resolved[0].at);
+        assert!(g.recent_events().eq(resolved.iter()));
     }
     #[test]
-    fn fixed_step_chunking_does_not_change_moves_or_captures() {
+    fn fixed_step_chunking_does_not_change_chained_moves_or_captures() {
         let extra = [
-            (0, 0, Side::White, Kind::Rook),
+            (-2, 0, Side::White, Kind::Rook),
             (2, 0, Side::Black, Kind::Pawn),
         ];
         let mut a = fixture(&extra);
         let mut b = fixture(&extra);
-        command(&mut a, Side::White, (0, 0), (2, 0)).unwrap();
-        command(&mut b, Side::White, (0, 0), (2, 0)).unwrap();
-        a.advance(3125);
-        for _ in 0..625 {
+        let rook = id(&a, Side::White, Hex::new(-2, 0));
+        let second = mv((0, 0), (2, 0));
+        let third = mv((2, 0), (2, 1));
+        for g in [&mut a, &mut b] {
+            g.submit(rook, mv((-2, 0), (0, 0))).unwrap();
+            g.enqueue(rook, second).unwrap();
+            g.enqueue(rook, third).unwrap();
+            assert_eq!(g.unit(rook).unwrap().remaining_ms(), 2400);
+        }
+        a.advance(6125);
+        for _ in 0..480 {
             b.advance(5);
         }
+        assert_eq!(b.active(Side::White), 1);
+        assert_eq!(b.unit(rook).unwrap().goal, Some(second.to));
+        assert_eq!(b.unit(rook).unwrap().queued(), &[third]);
+        for _ in 0..480 {
+            b.advance(5);
+        }
+        assert_eq!(b.active(Side::White), 1);
+        assert_eq!(b.unit(rook).unwrap().goal, Some(third.to));
+        assert_eq!(b.unit(rook).unwrap().remaining_ms(), 1200);
+        assert!(!b.position.pieces.contains_key(&second.to));
+        assert_eq!(
+            b.recent_events()
+                .find(|e| e.kind == EventKind::Capture)
+                .unwrap()
+                .at,
+            START_DELAY + 4800
+        );
+        for _ in 0..265 {
+            b.advance(5);
+        }
+        assert_eq!(a.now(), b.now());
         assert_eq!(a.captured_count(Side::Black), 1);
         assert_eq!(a.active(Side::White), 0);
+        assert_eq!(a.unit(rook).unwrap().anchor, third.to);
+        assert_eq!(a.recent_events().last().unwrap().at, START_DELAY + 6000);
         assert_eq!(state(&a), state(&b));
         assert_eq!(a.moves, b.moves);
+        assert!(a.recent_events().eq(b.recent_events()));
+        assert_eq!(a.take_queue_failure(), None);
+        assert_eq!(b.take_queue_failure(), None);
     }
     #[test]
-    fn bots_never_exceed_slots_and_preserve_material_and_unique_stationary_cells() {
+    fn bots_never_exceed_power_and_preserve_material_and_unique_stationary_cells() {
         let mut g = Game::default();
         g.advance(START_DELAY);
         for _ in 0..1000 {
@@ -1386,7 +2434,7 @@ mod tests {
                 if let Some((id, m)) = g.ai_move(side) {
                     g.submit(id, m).unwrap();
                 }
-                assert!(g.active(side) <= MOVE_LIMIT);
+                assert!(g.power_used(side) <= POWER_LIMIT);
             }
             g.advance(100);
             assert_eq!(
@@ -1416,7 +2464,7 @@ mod tests {
         }
     }
     #[test]
-    fn two_slot_clearance_maneuver_creates_a_royal_escape_without_castling_rules() {
+    fn full_power_clearance_maneuver_creates_a_royal_escape_without_castling_rules() {
         let mut g = fixture(&[
             (0, -4, Side::White, Kind::Queen),
             (1, -5, Side::Black, Kind::Queen),
@@ -1433,6 +2481,7 @@ mod tests {
         command(&mut g, Side::Black, (1, -5), (1, -4)).unwrap();
         command(&mut g, Side::Black, (0, -5), (1, -5)).unwrap();
         assert_eq!(g.active(Side::Black), 2);
+        assert_eq!(g.power_free(Side::Black), 0);
         assert_eq!(
             command(&mut g, Side::Black, (-1, -4), (-1, -3)),
             Err(Rejection::Full)
@@ -1452,8 +2501,21 @@ mod tests {
         ]);
         command(&mut g, Side::White, (0, 0), (0, 4)).unwrap();
         command(&mut g, Side::Black, (0, 4), (0, 0)).unwrap();
+        let white = id(&g, Side::White, Hex::new(0, 0));
+        let black = id(&g, Side::Black, Hex::new(0, 4));
+        g.enqueue(white, mv((0, 4), (-1, 4))).unwrap();
+        g.enqueue(black, mv((0, 0), (1, 0))).unwrap();
         g.advance(3000);
-        let location = Hex::new(0, 2).label();
+        assert!(g.unit(white).is_none());
+        assert!(g.unit(black).is_none());
+        assert_eq!(g.take_queue_failure(), None);
+        let tile = Hex::new(0, 2);
+        let location = tile.label();
+        let events: Vec<_> = g.recent_events().collect();
+        assert_eq!(events.len(), 2);
+        assert!(events.iter().all(|event| {
+            event.kind == EventKind::Interception && event.tile == tile && event.at < g.now()
+        }));
         assert_eq!(g.moves.len(), 2);
         assert!(
             g.moves
@@ -1471,6 +2533,9 @@ mod tests {
         ]);
         let rook = id(&g, Side::White, Hex::new(0, 0));
         command(&mut g, Side::White, (0, 0), (0, 4)).unwrap();
+        let next = mv((0, 4), (1, 4));
+        g.enqueue(rook, next).unwrap();
+        g.enqueue(rook, mv((1, 4), (1, 3))).unwrap();
         command(&mut g, Side::Black, (2, 3), (0, 3)).unwrap();
         g.advance(3580);
         assert_eq!(g.captured_count(Side::Black), 0);
@@ -1480,6 +2545,8 @@ mod tests {
         assert_eq!(g.unit(rook).unwrap().anchor, Hex::new(0, 3));
         assert_eq!(g.active(Side::White), 0);
         assert!(g.unit(rook).unwrap().waypoints().next().is_none());
+        assert!(g.unit(rook).unwrap().queued().is_empty());
+        assert_eq!(g.take_queue_failure(), Some((Side::White, next.to)));
         command(&mut g, Side::White, (0, 5), (0, 4)).unwrap();
         g.advance(800);
         assert_eq!(g.unit(rook).unwrap().anchor, Hex::new(0, 3));
@@ -1509,10 +2576,14 @@ mod tests {
                     let ready: Vec<u64> = g
                         .units
                         .iter()
-                        .filter(|u| u.piece.side == side && !u.marching())
+                        .filter(|u| {
+                            u.piece.side == side
+                                && !u.marching()
+                                && u.piece.kind.power() <= g.power_free(side)
+                        })
                         .map(|u| u.id)
                         .collect();
-                    if g.active(side) < MOVE_LIMIT && !ready.is_empty() {
+                    if !ready.is_empty() {
                         let mover = ready[roll() as usize % ready.len()];
                         let moves = g.legal_from(mover);
                         if !moves.is_empty() {
@@ -1520,7 +2591,7 @@ mod tests {
                                 .unwrap();
                         }
                     }
-                    assert!(g.active(side) <= MOVE_LIMIT, "seed={seed} turn={turn}");
+                    assert!(g.power_used(side) <= POWER_LIMIT, "seed={seed} turn={turn}");
                     let mut reserved = BTreeSet::new();
                     for u in g.units.iter().filter(|u| u.piece.side == side) {
                         for &h in &u.route {
@@ -1581,6 +2652,23 @@ mod tests {
         g.advance(800);
         assert!(!g.king_in_danger(Side::White));
         assert_eq!(g.outcome, Outcome::Playing);
+    }
+    #[test]
+    fn quiet_draw_preempts_a_same_tick_continuation() {
+        let mut g = fixture(&[(0, 0, Side::White, Kind::Rook)]);
+        g.advance(QUIET - 1200);
+        let first = mv((0, 0), (1, 0));
+        let rook = id(&g, Side::White, first.from);
+        g.submit(rook, first).unwrap();
+        g.enqueue(rook, mv((1, 0), (2, 0))).unwrap();
+        g.advance(2400);
+        assert!(matches!(g.outcome, Outcome::Draw(_)));
+        assert_eq!(g.now(), START_DELAY + QUIET);
+        let u = g.unit(rook).unwrap();
+        assert_eq!(u.anchor, first.to);
+        assert!(!u.marching());
+        assert!(u.queued().is_empty());
+        assert_eq!(g.take_queue_failure(), None);
     }
     #[test]
     fn quiet_draw_and_resignation_freeze_without_passive_combat() {

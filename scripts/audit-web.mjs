@@ -30,8 +30,13 @@ const files = new Map([
   ['/', ['index.html', 'text/html']],
   ['/index.html', ['index.html', 'text/html']],
   ['/host.js', ['host.js', 'text/javascript']],
+  ['/online.js', ['online.js', 'text/javascript']],
   ['/chess3.js', ['chess3.js', 'text/javascript']],
   ['/chess3.wasm', ['chess3.wasm', 'application/wasm']],
+  ['/codec.js', ['codec.js', 'text/javascript']],
+  ...['pieces.png', 'buttons.png', 'scenery.png'].map(file => [`/${file}`, [file, 'image/png']]),
+  ['/title.webp', ['title.webp', 'image/webp']],
+  ...['AdwaitaSans-Regular.ttf', 'LiberationSerif-Bold.ttf', 'BodoniModa.ttf', 'IBMPlexMono-Medium.ttf'].map(file => [`/${file}`, [file, 'font/ttf']]),
 ]);
 const server = createServer(async (request, response) => {
   const entry = files.get(new URL(request.url, 'http://localhost').pathname);

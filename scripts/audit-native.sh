@@ -19,7 +19,7 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-cargo build --release
+bash scripts/build-native.sh
 cc -std=c11 -Wall -Wextra -Werror -O2 scripts/native-input-test.c -lX11 -lm -o "$run/native-input-test"
 number=""
 for candidate in $(seq 93 119); do
@@ -39,7 +39,7 @@ done
 for mode in normal minimum; do
   cases="$run/$mode"
   mkdir -p "$cases/frames"
-  DISPLAY=":$number" XAUTHORITY="$auth" ./target/release/chess3 --capture-dir "$cases/frames" --capture-on-demand > "$cases/game.log" 2>&1 & game=$!
+  DISPLAY=":$number" XAUTHORITY="$auth" ./target/native/chess3 --capture-dir "$cases/frames" > "$cases/game.log" 2>&1 & game=$!
   sleep 1
   DISPLAY=":$number" XAUTHORITY="$auth" timeout 60 "$run/native-input-test" "$cases" "$mode" > "$cases/input.log" 2>&1
   wait "$game"; game=""

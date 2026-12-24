@@ -1,0 +1,346 @@
+namespace chess
+
+priv fn divider(mut c: Canvas, x: f64, y: f64, w: f64) {
+    let mid = x + w / 2.0
+    rect(mut c, x, y, w / 2.0 - 20.0, 1.0, 0.0, 0x72323e)
+    rect(mut c, mid + 20.0, y, w / 2.0 - 20.0, 1.0, 0.0, 0x72323e)
+    let crown = [Point { x: mid - 9.0, y: y - 4.0 }, Point { x: mid - 4.0, y },
+        Point { x: mid, y: y - 6.0 }, Point { x: mid + 4.0, y }, Point { x: mid + 9.0, y: y - 4.0 },
+        Point { x: mid + 6.0, y: y + 4.0 }, Point { x: mid - 6.0, y: y + 4.0 }]
+    for i in 0..7 { line(mut c, crown[i], crown[(i + 1) % 7], 1.6, SCARLET, false) }
+}
+
+priv fn menu_label(op: u32) -> str {
+    if op == FLIP { "Flip" } else if op == CLEAR { "Clear" } else if op == BACK { "Back" }
+    else if op == RULES { "Rules" } else if op == MOVEMENT { "Movement" } else if op == CYCLE { "Promote" }
+    else if op == NEW_GAME { "New game" } else if op == SWITCH { "Mode" }
+    else if op == QUICK { "Room" } else { "Resign" }
+}
+
+priv fn menu(mut c: Canvas, mut t: Table, g: Game) {
+    let l = t.layout
+    let touch = l.touch != 0
+    let x = if touch { 24.0 } else { l.cx - 254.0 }
+    let y = if touch { 0.0 } else { l.cy - 250.0 }
+    let w = if touch { l.w - 48.0 } else { 508.0 }
+    let who = side_name(t.side)
+    let promotion = name(t.presets[t.side.to_u64()])
+    let finished = g.outcome != 0
+    let room_or_resign = if t.online != 0 { QUICK } else { RESIGN }
+    let history_y: f64 = if touch { if finished { 220.0 } else { 270.0 } } else { y + 308.0 }
+    if touch {
+        label(mut c, TITLE, x, 36.0, 24.0, CREAM, w - 80.0, "Game controls")
+        let phase = if g.outcome != 0 { "Game over" } else if t.online != 0 { "Live" } else { "Paused" }
+        label(mut c, RIGHT, x + w, 36.0, 13.0, ACCENT, 76.0, phase)
+        divider(mut c, x, 55.0, w)
+        // Board controls, reference and promotion, then match actions.
+        let actions = if finished {
+            if t.online != 0 { [FLIP, QUICK, BACK, RULES, MOVEMENT, 0, 0, 0, 0] }
+            else { [FLIP, RULES, BACK, NEW_GAME, SWITCH, MOVEMENT, 0, 0, 0] }
+        } else { [FLIP, CLEAR, BACK, RULES, MOVEMENT, CYCLE, NEW_GAME, SWITCH, room_or_resign] }
+        let bw = (w - 12.0) / 3.0
+        for i in 0..9 {
+            let op = actions[i]
+            if op == 0 || (t.online != 0 && (op == NEW_GAME || op == SWITCH)) { continue }
+            button(mut c, mut t, op, x + (i % 3).to_f64() * (bw + 6.0),
+                69.0 + (i / 3).to_f64() * 56.0, bw, 46.0, menu_label(op), op == BACK)
+        }
+        if t.online != 0 && !finished {
+            label(mut c, LEFT, x, 204.0, 14.0, SOFT, 2.0 * bw, "Online play continues.")
+        }
+        if finished {
+            label(mut c, LEFT, x, 192.0, 14.0, SOFT, w, "Duration: ${clock_text(g)}")
+        } else {
+            label(mut c, LEFT, x, 244.0, 14.0, SOFT, w, "$who next promotion: $promotion")
+        }
+    } else {
+        panel(mut c, x - 26.0, y, 560.0, 500.0)
+        label(mut c, TITLE, x, y + 44.0, 31.0, CREAM, 295.0, "Match menu")
+        let mode = if t.local == 1 { "Local · Two players" } else { "Solo · CPU ${level_name(t.level)}" }
+        let phase = if g.outcome == 0 { "Paused" } else { "Finished" }
+        let detail = if t.online != 0 { "Online · $who / ${clock_text(g)}" } else { "$mode / $phase" }
+        label(mut c, LEFT, x, y + 80.0, 15.0, SOFT, 375.0, detail)
+        button(mut c, mut t, BACK, x + 399.0, y + 22.0, 109.0, 44.0, "Back", true)
+        let actions = [NEW_GAME, SWITCH, FLIP, RULES, room_or_resign]
+        for i in 0..5 {
+            if (t.online != 0 && i < 2) || (finished && actions[i] == RESIGN) { continue }
+            button(mut c, mut t, actions[i], x + i.to_f64() * 103.0, y + 111.0, 96.0, 44.0, menu_label(actions[i]), false)
+        }
+        if t.online != 0 && !finished {
+            label(mut c, LEFT, x, y + 133.0, 14.0, ACCENT, 191.0, "Menus don’t pause online play.")
+        }
+        if finished {
+            label(mut c, TITLE, x, y + 200.0, 20.0, CREAM, w, "Duration: ${clock_text(g)}")
+            label(mut c, LEFT, x, y + 234.0, 16.0, SOFT, w, "Pieces lost     White: ${g.losses[0]}     Black: ${g.losses[1]}")
+        } else {
+            label(mut c, LEFT, x, y + 183.0, 13.0, SOFT, 215.0, "Next promotion")
+            label(mut c, LEFT, x, y + 218.0, 16.0, CREAM, 210.0, "$who · $promotion")
+            for j in 0..4 {
+                let kind = QUEEN - j.to_u32()
+                button(mut c, mut t, PRESET + j.to_u32(), x + 232.0 + j.to_f64() * 70.0, y + 187.0, 64.0, 44.0,
+                    name(kind), t.presets[t.side.to_u64()] == kind)
+            }
+            let keys = if t.online != 0 { "Keys 1–4 set your choice. Open Room for multiplayer controls." }
+                else { "Keys 1–4 set White’s choice. Shift + 1–4 set Black’s." }
+            label(mut c, LEFT, x, y + 257.0, 13.0, SOFT, w, keys)
+        }
+        divider(mut c, x, y + 281.0, w)
+    }
+    label(mut c, TITLE, x, history_y, 18.0, CREAM, w, "Recent events")
+    let available = if touch { l.h - history_y - 10.0 } else { 185.0 }
+    if t.events == 0 && available >= 34.0 {
+        label(mut c, LEFT, x + 14.0, history_y + 26.0, 14.0, SOFT, w - 14.0, "No events yet.")
+    }
+    for i in 0..t.events {
+        let dy = 24.0 + i.to_f64() * 22.0
+        if dy + 8.0 <= available {
+            label(mut c, LEFT, x + 14.0, history_y + dy, 14.0, SOFT, w - 14.0, event_text(t.recent[i]))
+        }
+    }
+}
+
+priv fn confirm(mut c: Canvas, mut t: Table) {
+    let l = t.layout
+    let touch = l.touch != 0
+    let x = if touch { 24.0 } else { l.cx - 243.0 }
+    let y = if touch { 36.0 } else { l.cy - 39.0 }
+    let w = if touch { l.w - 48.0 } else { 486.0 }
+    let who = side_name(t.resign_side)
+    let title = if t.dialog == SWITCH && !touch && t.local != 0 { "Switch to solo play?" }
+        else if t.dialog == SWITCH { "Switch mode?" }
+        else if t.dialog == RESIGN { "Resign $who?" } else { "Start a new game?" }
+    let detail = if t.dialog == SWITCH {
+        if t.local != 0 { "Start a new game against the CPU." } else { "Start local play on this device." }
+    } else if t.dialog == RESIGN { "${side_name(1 - t.resign_side)} will win the match." }
+    else { "Reset the board and start a fresh countdown." }
+    if !touch { panel(mut c, x - 26.0, l.cy - 150.0, 538.0, 299.0) }
+    label(mut c, TITLE, x, y, if touch { 23.0 } else { 29.0 }, CREAM, w, title)
+    label(mut c, LEFT, x, y + 47.0, 15.0, SOFT, w, detail)
+    let by = if touch { l.h - (if t.dialog == REPLAY { 126.0 } else { 70.0 }) } else { l.cy + 86.0 }
+    let bw = (w - 6.0) / 2.0
+    let first = if touch { CONFIRM } else { BACK }
+    let second = if touch { BACK } else { CONFIRM }
+    button(mut c, mut t, first, x, by, bw, 44.0, if touch { "Confirm" } else { "Cancel" }, touch)
+    button(mut c, mut t, second, x + bw + 6.0, by, bw, 44.0, if touch { "Cancel" } else { "Confirm" }, !touch)
+}
+
+priv fn marker_guide(mut c: Canvas, x: f64, y: f64, w: f64, space: f64) {
+    let stacked = space >= 268.0
+    let names = ["Move", "Capture", "Wait", "In flight", "Queued"]
+    let notes = ["Choose an empty tile.", "Take the piece inside the ring.", "Wait for play or power.", "The solid route is committed.", "Numbers show the next steps."]
+    let step = ((space - 68.0) / 5.0).clamp(40.0, 76.0)
+    let r = if stacked { (step * 0.48).min(28.0) } else { 19.0 }
+    label(mut c, LEFT, x, y + 27.0, 15.0, IVORY, w / 2.0 - 4.0, "White targets are ivory.")
+    label(mut c, LEFT, x + w / 2.0, y + 27.0, 15.0, STEEL, w / 2.0, "Black targets are blue.")
+    for i in 0..5 {
+        let px = if stacked { x + 28.0 } else { x + (i.to_f64() + 0.5) * w / 5.0 }
+        let py = if stacked { y + 55.0 + (i.to_f64() + 0.5) * step } else { y + 67.0 }
+        let p = Point { x: px, y: py }
+        shape(mut c, 2, p, r, 0.0, BURGUNDY)
+        if i < 3 {
+            target_marker(mut c, p, r, if i == 2 { STEEL } else { IVORY }, i == 1, i != 2)
+            if i == 1 { sprite(mut c, p, r * 0.87, Piece { side: 1, kind: PAWN }) }
+        } else {
+            let end = Point { x: px + r * 0.48, y: py }
+            line(mut c, Point { x: px - r * 0.88, y: py }, end, 2.5, STEEL, i == 4)
+            if i == 3 { shape(mut c, 3, end, 5.0, 2.0, STEEL) }
+            else {
+                shape(mut c, 3, end, 9.0, 0.0, INK)
+                label(mut c, CENTER, end.x, py, 13.0, CREAM, 14.0, "1")
+            }
+        }
+        if stacked {
+            label(mut c, TITLE, x + 68.0, py - 9.0, 17.0, CREAM, w - 68.0, names[i])
+            label(mut c, LEFT, x + 68.0, py + 9.0, 14.0, SOFT, w - 68.0, notes[i])
+        } else {
+            label(mut c, CENTER, px, py + 29.0, 14.0, CREAM, w / 5.0 - 4.0, names[i])
+        }
+    }
+}
+
+priv fn rules_page(mut c: Canvas, page: u32, x: f64, y: f64, w: f64, space: f64, touch: bool) {
+    let titles = ["Win by capturing the king", "Read the board markers", "Power and follow-ups",
+        "Capture and interception", "Promotion and draws", "Touch, local play and pause"]
+    label(mut c, TITLE, x, y, 21.0, CREAM, w, titles[page.to_u64()])
+    if page == 1 { marker_guide(mut c, x, y, w, space); return }
+    let lines: [str; 6] = match page {
+        0 => ["Preview only for the first 3 seconds.", "After that, both sides move at once.",
+            "Select a piece and choose a marked tile.", "Committed moves cannot be cancelled.",
+            "Threat warnings are advisory.", "The first side to take the enemy king wins."],
+        2 => ["Each side has 6 power. Moving costs:", "Pawn 1; knight, bishop, king 2; rook 3; queen 4.",
+            "Power returns on landing or loss.", "Queue up to two follow-ups.", "They reserve no power.",
+            "A blocked step cancels the rest."],
+        3 => ["When enemy movers collide, higher power", "wins and keeps its route and queue.",
+            "Equal power: both are lost.", "Capture idle enemies on landing.",
+            "A new blocker stops a slide.", "Knights avoid clashes until landing."],
+        4 => ["Pawns promote at the far rim.", "Choose a preset before committing.",
+            "Future steps use the new piece’s power.", "Simultaneous king captures draw.",
+            "Three minutes without a capture", "or pawn advance also draw."],
+        _ => if touch { ["Use the middle button to switch sides.", "Switching clears selection, not orders.",
+            "Tap a numbered tile to trim the queue.", "Flip rotates the board for both sides.",
+            "Offline play pauses when focus leaves.", "Online pauses need both players."] }
+            else { ["In local play, White uses the mouse.", "Black uses the keyboard.",
+                "Right-click a number to trim the queue.", "Flip rotates the board for both sides.",
+                "Offline play pauses when focus leaves.", "Online pauses need both players."] },
+    }
+    let spacing = ((space - 40.0) / 5.0).min(19.0)
+    for i in 0..6 {
+        label(mut c, LEFT, x, y + 28.0 + i.to_f64() * spacing, 15.0, SOFT, w, lines[i])
+    }
+}
+
+priv fn diagrams(mut c: Canvas, t: Table, kind: u32) {
+    let l = t.layout
+    let width = (l.w - 48.0).min(672.0)
+    let y = if l.touch != 0 { 115.0 } else { l.cy - 68.0 }
+    let r = (width / 21.0).min((l.h - 212.0) / 10.0).clamp(5.0, 26.0)
+    for j in 0..2 {
+        let side = j.to_u32()
+        let piece = Piece { side, kind }
+        let x = l.w / 2.0 + (j.to_f64() - 0.5) * width / 2.0
+        let center = y + 18.0 + 4.4 * r
+        let dir = if side == t.flipped { "up" } else { "down" }
+        label(mut c, HEADING, x, y, 17.0, CREAM, width * 0.43, "${side_name(side)}: $dir")
+        let board = Board {}
+        board.put(Hex {}, piece)
+        let scale = if t.flipped == 0 { r * ROOT3 } else { -r * ROOT3 }
+        for i in 0..121 {
+            let h = cell(i)
+            if h.distance(Hex {}) > 2 { continue }
+            let p = Point { x: x + point(h).x * scale, y: center + point(h).y * scale }
+            shape(mut c, 2, p, r * 0.96, 0.0, BURGUNDY)
+            if path(board, Hex {}, h).count > 0 {
+                shape(mut c, 3, p, r * 0.28, 0.0, side_color(side))
+            }
+        }
+        sprite(mut c, Point { x, y: center }, r, piece)
+    }
+}
+
+priv fn guide(mut c: Canvas, mut t: Table) {
+    let l = t.layout
+    let touch = l.touch != 0
+    let x = if touch { 24.0 } else { l.cx - 368.0 }
+    let w = if touch { l.w - 48.0 } else { 736.0 }
+    let y = if touch { 36.0 } else { l.cy - 231.0 }
+    let page = t.page + 1
+    let rules = t.dialog == RULES
+    if touch { divider(mut c, x, 55.0, w) }
+    if !touch {
+        panel(mut c, x - 24.0, l.cy - 284.0, 784.0, 568.0)
+        let tabs = [RULES, MOVEMENT, SHORTCUTS]
+        let titles = ["Rules", "Piece movement", "Shortcuts"]
+        for i in 0..3 {
+            button(mut c, mut t, tabs[i], x + i.to_f64() * 154.0, y + 34.0, 146.0, 42.0, titles[i], t.dialog == tabs[i])
+        }
+        button(mut c, mut t, BACK, x + w - 110.0, y - 22.0, 110.0, 44.0, "Back", false)
+        if t.dialog == SHORTCUTS {
+            label(mut c, TITLE, x, y, 31.0, CREAM, 500.0, "Game controls")
+            label(mut c, TITLE, x + 5.0, l.cy - 111.0, 21.0, ACCENT, 220.0, "White / Mouse")
+            label(mut c, TITLE, l.cx + 10.0, l.cy - 111.0, 21.0, ACCENT, 330.0, "Black / Local keyboard")
+            let white = ["Click to select, move or queue.", "Right-click a number to trim.", "1–4   Promotion preset", "R   Resign White"]
+            let black = ["Arrows, comma and period to aim.", "Space to order. Backspace to undo.", "Shift + 1–4   Promotion preset", "Shift + R   Resign Black"]
+            for i in 0..4 {
+                let row = l.cy - 68.0 + i.to_f64() * 31.0
+                label(mut c, LEFT, x + 5.0, row, 16.0, CREAM, 336.0, white[i])
+                label(mut c, LEFT, l.cx + 10.0, row, 16.0, CREAM, 336.0, black[i])
+            }
+            label(mut c, TITLE, x + 5.0, l.cy + 92.0, 21.0, ACCENT, w, "Match")
+            label(mut c, LEFT, x + 5.0, l.cy + 134.0, 16.0, SOFT, w, "P   Pause       F   Flip       M   Change mode       C   CPU level       N   New game")
+            label(mut c, LEFT, x + 5.0, l.cy + 208.0, 16.0, CREAM, 454.0, "Esc   Back or clear selection       Enter   Confirm")
+            label(mut c, LEFT, l.cx + 152.0, l.cy + 208.0, 16.0, ACCENT, 26.0, "Q")
+            label(mut c, LEFT, l.cx + 190.0, l.cy + 208.0, 16.0, CREAM, 150.0, if t.native != 0 { "Quit the game" } else { "Pause the game" })
+            return
+        }
+    }
+    if rules {
+        let title = if touch { "Rules / $page of 6" } else { "Kingslayer Field Guide" }
+        label(mut c, TITLE, x, y, if touch { 23.0 } else { 31.0 }, CREAM, w - 86.0, title)
+        let width = if touch { (w - 24.0).min(568.0) } else { w }
+        rules_page(mut c, t.page, l.w / 2.0 - width / 2.0, y + (if touch { 52.0 } else { 100.0 }),
+            width, if touch { l.h - 156.0 } else { 130.0 }, touch)
+        if !touch {
+            label(mut c, TITLE, x, l.cy + 18.0, 21.0, ACCENT, 330.0, "Six power per side")
+            label(mut c, LEFT, x, l.cy + 53.0, 16.0, CREAM, w, "Pawn 1    ·    Knight, bishop, king 2    ·    Rook 3    ·    Queen 4")
+            label(mut c, LEFT, x, l.cy + 91.0, 16.0, SOFT, w, "White: Click a piece, then a mark. Right-click a number to trim its queue.")
+            label(mut c, LEFT, x, l.cy + 119.0, 16.0, SOFT, w, "Local Black: Arrows and comma / period to aim. Space orders. Backspace undoes.")
+            label(mut c, LEFT, x, l.cy + 156.0, 16.0, SOFT, w, "P pause   ·   F flip   ·   M mode   ·   C CPU level   ·   N new game   ·   R resign   ·   Esc back")
+        }
+    } else {
+        let kinds = [KING, QUEEN, ROOK, BISHOP, KNIGHT, PAWN]
+        let kind = kinds[t.page.to_u64()]
+        if !touch { label(mut c, TITLE, x, y, 31.0, CREAM, 500.0, "How the pieces move") }
+        let ky = if touch { y } else { y + 111.0 }
+        label(mut c, TITLE, x, ky, 24.0, CREAM, 96.0, name(kind))
+        label(mut c, RIGHT, x + w, ky + 2.0, 15.0, SOFT, 124.0, "Movement / $page of 6")
+        label(mut c, LEFT, if touch { x } else { x + 112.0 }, if touch { y + 35.0 } else { ky }, 16.0, SOFT, w, "${hint(kind)}  Cost: ${power(kind)} power.")
+        diagrams(mut c, t, kind)
+    }
+    let by = if touch { l.h - 68.0 } else { l.cy + 207.0 }
+    if !touch {
+        button(mut c, mut t, PREV, x, by, 130.0, 44.0, "Previous", false)
+        label(mut c, CONTROL, l.cx, by + 22.0, 15.0, SOFT, 120.0, "$page / 6")
+        button(mut c, mut t, NEXT, x + w - 130.0, by, 130.0, 44.0, "Next", false)
+        return
+    }
+    let bw = (w - 18.0) / 4.0
+    let actions = [PREV, NEXT, if rules { MOVEMENT } else { RULES }, BACK]
+    let names = ["Prev", "Next", if rules { "Movement" } else { "Rules" }, "Back"]
+    for i in 0..4 {
+        button(mut c, mut t, actions[i], x + i.to_f64() * (bw + 6.0), by, bw, 44.0, names[i], i == 3)
+    }
+}
+
+@export("ui_draw")
+pub fn draw(mut c: Canvas, mut t: Table, g: Game) -> u32 {
+    c.count = 0
+    t.count = 0
+    let l = t.layout
+    if l.small != 0 {
+        let x = l.w / 2.0
+        let y = l.h / 2.0
+        let w = (l.w - 8.0).min(442.0)
+        panel(mut c, x - w / 2.0, y - 100.0, w, 200.0)
+        label(mut c, HEADING, x, y - 26.0, 25.0, CREAM, l.w - 20.0, "More room needed")
+        let detail = if t.online != 0 { "Online play continues. Rotate or enlarge the window." }
+            else if l.touch != 0 { "Your game is paused. Rotate or enlarge the window." }
+            else { "Your game is paused. Resize to at least 1000 x 640." }
+        label(mut c, CENTER, x, y + 36.0, 15.0, SOFT, (l.w - 24.0).min(398.0), detail)
+        return c.count
+    }
+    let board = idle(g)
+    let threats = [danger(g, board, 0), danger(g, board, 1)]
+    if t.reduced == 0 { trace(mut t, g) }
+    draw_board(mut c, t, g, threats)
+    if l.touch == 0 { desktop(mut c, mut t, g, threats) }
+    else { mobile(mut c, mut t, g, threats) }
+    banner(mut c, t, g)
+    let sheet = t.dialog * 8 + t.page
+    if sheet != t.sheet { t.sheet = sheet; t.sheet_ms = 0 }
+    if t.dialog != 0 {
+        t.count = 0
+        let fade = if t.reduced == 0 { 1.0 - t.sheet_ms.to_f64() / 180.0 } else { 0.0 }
+        if l.touch != 0 {
+            c.count = 0
+            rect(mut c, 0.0, 0.0, l.w, l.h, 0.0, PANEL)
+        } else {
+            veil(mut c, 0.0, 0.0, l.w, l.h, INK, 0.42 - fade * 0.3)
+        }
+        let first = c.count.to_u64()
+        if t.dialog == MENU { menu(mut c, mut t, g) }
+        else if t.dialog == RULES || t.dialog == MOVEMENT || t.dialog == SHORTCUTS { guide(mut c, mut t) }
+        else { confirm(mut c, mut t) }
+        if fade > 0.0 {
+            // Fade the content in place so button coordinates never drift.
+            let panel = c.items[first]
+            let x = if l.touch == 0 { panel.x.to_f64() } else { 0.0 }
+            let y = if l.touch == 0 { panel.y.to_f64() } else { 0.0 }
+            let w = if l.touch == 0 { panel.w.to_f64() } else { l.w }
+            let h = if l.touch == 0 { panel.h.to_f64() } else { l.h }
+            veil(mut c, x, y, w, h, PANEL, 0.79 * fade * fade)
+            let sweep = w * (1.0 - fade * fade)
+            veil(mut c, x + (w - sweep) / 2.0, y, sweep, 2.0, SCARLET, fade)
+        }
+    }
+    c.count
+}

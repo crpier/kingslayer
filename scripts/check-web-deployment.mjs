@@ -6,7 +6,9 @@ import { readFile } from 'node:fs/promises';
 const base = new URL(process.argv[2] || 'https://chess3.crispier.me/');
 assert.equal(base.protocol, 'https:', 'Deployment checks require HTTPS');
 if (!base.pathname.endsWith('/')) base.pathname += '/';
-const files = ['index.html', 'host.js', 'chess3.js', 'chess3.wasm', 'font-license.txt'];
+const files = ['index.html', 'host.js', 'online.js', 'chess3.js', 'chess3.wasm', 'codec.js',
+  'pieces.png', 'buttons.png', 'scenery.png', 'title.webp', 'BodoniModa.ttf', 'IBMPlexMono-Medium.ttf',
+  'AdwaitaSans-Regular.ttf', 'LiberationSerif-Bold.ttf', 'font-license.txt'];
 const assets = [];
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 for (const file of files) {
@@ -18,7 +20,9 @@ for (const file of files) {
   assert.equal(hash(bytes), hash(await readFile(`target/web/${file}`)), `${file}: deployed bytes differ from local build`);
   assert.equal(response.headers.get('x-content-type-options'), 'nosniff');
   assert.match(response.headers.get('cache-control') || '', /must-revalidate/);
-  if (file.endsWith('.wasm')) assert.equal(response.headers.get('content-type')?.split(';')[0], 'application/wasm');
+  const mime = response.headers.get('content-type')?.split(';')[0];
+  if (file.endsWith('.wasm')) assert.equal(mime, 'application/wasm');
+  if (file.endsWith('.js')) assert.match(mime || '', /^(text|application)\/javascript$/);
   assets.push({ file, bytes: bytes.length, sha256: hash(bytes) });
 }
 const missing = await fetch(new URL('__deployment_check_missing__', base), { signal: AbortSignal.timeout(30_000) });

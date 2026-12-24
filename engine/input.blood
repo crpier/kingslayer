@@ -1,0 +1,414 @@
+namespace chess
+
+priv const NONE: u64 = 99
+priv const MENU: u32 = 1
+priv const RULES: u32 = 2
+priv const MOVEMENT: u32 = 3
+priv const NEW_GAME: u32 = 4
+priv const SWITCH: u32 = 5
+priv const RESIGN: u32 = 6
+priv const REPLAY: u32 = 7
+priv const BACK: u32 = 8
+priv const CONFIRM: u32 = 9
+priv const PAUSE: u32 = 10
+priv const QUICK: u32 = 11
+priv const FLIP: u32 = 12
+priv const CLEAR: u32 = 13
+priv const CYCLE: u32 = 14
+priv const NEXT: u32 = 15
+priv const PREV: u32 = 16
+priv const SHORTCUTS: u32 = 17
+priv const PRESET: u32 = 20
+
+@repr(C) @derive(Copy)
+pub struct Button {
+    x: f64 = 0.0, y: f64 = 0.0, w: f64 = 0.0, h: f64 = 0.0, action: u32 = 0
+}
+
+@repr(C) @derive(Copy)
+pub struct Layout {
+    w: f64 = 0.0, h: f64 = 0.0, cx: f64 = 0.0, cy: f64 = 0.0, radius: f64 = 0.0
+    touch: u32 = 0, wide: u32 = 0, small: u32 = 0
+}
+
+priv fn layout(w: f64, h: f64, touch: u32) -> Layout {
+    let l = Layout { w, h, cx: w / 2.0, cy: h / 2.0, touch }
+    let bw = w - 320.0
+    let bh = h - 64.0
+    if touch != 0 {
+        if w >= 500.0 && w > h {
+            l.wide = 1
+            bw = w - 264.0
+            bh = h - 16.0
+            l.cx = 8.0 + bw / 2.0
+        } else {
+            bw = w - 16.0
+            bh = h - 176.0
+            l.cy -= 24.0
+        }
+        if w < 320.0 || h < 280.0 || bh < 14.0 * 11.0 * ROOT3 || bw < 238.0 { l.small = 1 }
+    } else if w < 1000.0 || h < 640.0 { l.small = 1 }
+    l.radius = (bw / 17.0).min(bh / (11.0 * ROOT3)).max(1.0)
+    l
+}
+
+@repr(C)
+pub struct Table {
+    layout: Layout = Layout {}
+    selected: [u64; 2] = [99; 2]
+    cursor: Hex = Hex { r: -4 }
+    hover: Hex = Hex { q: 99 }
+    mouse: Point = Point { x: -1.0, y: -1.0 }
+    hot: u32 = 0, hot_ms: u64 = 0
+    presets: [u32; 2] = [5; 2]
+    local: u32 = 0, online: u32 = 0, side: u32 = 0, flipped: u32 = 0
+    paused: u32 = 0, focused: u32 = 0, blocked: u32 = 0
+    level: u32 = 0, cpu_at: u64 = 5400
+    dialog: u32 = 0, parent: u32 = 0, page: u32 = 0, resign_side: u32 = 0
+    buttons: [Button; 24] = [Button {}; 24], count: u64 = 0
+    recent: [Event; 6] = [Event {}; 6], events: u64 = 0
+    error: u32 = 0, error_until: u64 = 0
+    focus_side: u32 = 0
+    predicted: u64 = 0, forfeit: u32 = 0
+    native: u32 = 0
+    reduced: u32 = 0, finish_ms: u64 = 0
+    motion_ms: u64 = 0, sheet_ms: u64 = 0, sheet: u32 = 0
+    // At most six live movers per side, plus one fading leg per mover.
+    cuts: [Cut; 24] = [Cut {}; 24]
+}
+
+@export("ui_reduce_motion")
+pub fn reduce_motion(mut t: Table, reduced: u32) {
+    if reduced != 0 && t.reduced == 0 { t.cuts = [Cut {}; 24] }
+    t.reduced = reduced
+}
+
+@export("ui_size")
+pub fn ui_size() -> u32 { std.mem.size_of<Table>().to_u32() }
+
+@export("ui_reset")
+pub fn reset(mut t: Table, online: u32, side: u32) {
+    t = Table { online, side, flipped: side, focus_side: side }
+}
+
+priv fn cadence(level: u32) -> u64 {
+    if level == 0 { 2400 } else if level == 1 { 1500 } else { 650 }
+}
+
+priv fn frozen(t: Table) -> bool {
+    t.paused != 0 || t.focused == 0 || t.blocked != 0 || t.layout.small != 0 || t.dialog != 0
+}
+
+priv fn remember(mut t: Table, ev: Event) {
+    if ev.action == DROPPED {
+        t.error = 8
+        t.error_until = ev.at + 1500
+        return
+    }
+    for i in 0..5 { t.recent[5 - i] = t.recent[4 - i] }
+    t.recent[0] = ev
+    t.events = std.num.min(t.events + 1, 6)
+}
+
+@export("ui_frame")
+pub fn frame(mut t: Table, mut g: Game, mut log: Log, w: f64, h: f64, touch: u32,
+    focused: u32, blocked: u32, ms: f64) {
+    t.layout = layout(w, h, touch)
+    t.focused = focused
+    t.blocked = blocked
+    // Hover follows the last displayed set of active controls, even in a
+    // paused menu. A touch release must never leave a sticky hover behind.
+    let hot = if focused != 0 && blocked == 0 && touch == 0 { hit(t, t.mouse.x, t.mouse.y) } else { 0 }
+    if hot != t.hot { t.hot = hot; t.hot_ms = 0 }
+    if hot != 0 { t.hot_ms = std.num.min(180, t.hot_ms + ms.to_u64()) }
+    if focused != 0 && blocked == 0 && t.dialog != 0 {
+        t.sheet_ms = std.num.min(180, t.sheet_ms + ms.to_u64())
+    }
+    // A final online snapshot stops the match clock. Let the last capture
+    // settle locally without advancing the simulation or moving any pieces.
+    if g.outcome != 0 {
+        if focused != 0 && blocked == 0 && t.dialog == 0 && t.layout.small == 0 {
+            t.finish_ms = std.num.min(800, t.finish_ms + ms.to_u64())
+        }
+        return
+    }
+    t.finish_ms = 0
+    if frozen(t) { return }
+    t.motion_ms += ms.to_u64()
+    if t.online != 0 {
+        t.predicted = std.num.min(650, t.predicted + ms.to_u64())
+        return
+    }
+    step(mut g, mut log, ms)
+    for i in 0..log.count { remember(mut t, log.events[i]) }
+    if t.local == 0 && g.now >= t.cpu_at {
+        cpu(mut g, 1, t.level == 0)
+        t.cpu_at = g.now + cadence(t.level)
+    }
+}
+
+@export("ui_state")
+pub fn state(mut t: Table, paused: u32, error: u32, now: f64, forfeit: u32) {
+    t.paused = paused
+    t.predicted = 0
+    t.forfeit = forfeit
+    if error != 0 {
+        t.error = error
+        t.error_until = now.to_u64() + 1500
+    }
+}
+
+@export("ui_events")
+pub fn events(mut t: Table, data: [f64]) {
+    t.events = 0
+    for i in 0..(data.len() / 7) {
+        let k = i * 7
+        remember(mut t, Event {
+            at: data[k].to_u64(), tile: hex(data[k + 1].to_i32(), data[k + 2].to_i32()),
+            piece: Piece { side: data[k + 3].to_u32(), kind: data[k + 4].to_u32() },
+            action: data[k + 5].to_u32(), winner: data[k + 6].to_u32(),
+        })
+    }
+}
+
+// Only extrapolate the sprite. A server snapshot must confirm a landing,
+// capture or refund before it can affect the controls or legal orders.
+priv fn visible_position(t: Table, u: Unit) -> Point {
+    if !u.moving() || t.predicted == 0 { return u.pos }
+    let dest = point(u.route.tiles[0])
+    let delta = dest.minus(u.pos)
+    let step = u.speed * t.predicted.to_f64() / 1000.0
+    let d = delta.length()
+    if d <= step { return dest }
+    Point { x: u.pos.x + delta.x * step / d, y: u.pos.y + delta.y * step / d }
+}
+
+priv fn scale(t: Table) -> f64 {
+    let d = t.layout.radius * ROOT3
+    if t.flipped == 0 { d } else { -d }
+}
+
+priv fn screen(t: Table, p: Point) -> Point {
+    let factor = scale(t)
+    Point { x: t.layout.cx + p.x * factor, y: t.layout.cy + p.y * factor }
+}
+
+priv fn pick(t: Table, x: f64, y: f64) -> Hex {
+    let factor = scale(t)
+    let h = tile_at(Point { x: (x - t.layout.cx) / factor, y: (y - t.layout.cy) / factor })
+    if t.layout.touch == 0 || h.on_board() || h.distance(Hex {}) != 6 { return h }
+    // Extend only into the unused rim. Never redirect a neighboring tile.
+    let near = h
+    let best = t.layout.radius * ROOT3 / 2.0 + 5.0
+    for d in edges() {
+        let candidate = hex(h.q + d.q, h.r + d.r)
+        if !candidate.on_board() { continue }
+        let distance = screen(t, point(candidate)).minus(Point { x, y }).length()
+        if distance < best { near = candidate; best = distance }
+    }
+    near
+}
+
+priv fn contains(b: Button, x: f64, y: f64) -> bool {
+    x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h
+}
+
+priv fn hit(t: Table, x: f64, y: f64) -> u32 {
+    for i in 0..t.count {
+        let b = t.buttons[i]
+        if contains(b, x, y) { return b.action }
+    }
+    0
+}
+
+priv fn restart(mut t: Table, mut g: Game) {
+    new_game(mut g)
+    t = Table { layout: t.layout, flipped: t.flipped, focused: t.focused, local: t.local, native: t.native,
+        level: t.level, cpu_at: START + cadence(t.level), reduced: t.reduced }
+}
+
+// Return codes 2-4 request a room control from the host. A browser never
+// starts, pauses, resigns or resets the authoritative game locally.
+priv fn action(mut t: Table, mut g: Game, op: u32) -> u32 {
+    if g.outcome != 0 && (op == RESIGN || op == CYCLE || op >= PRESET || (op == QUICK && t.online == 0)) { return 0 }
+    if op == BACK {
+        if t.dialog == 0 { t.selected = [NONE; 2] }
+        t.dialog = t.parent
+        t.parent = 0
+    } else if op == CONFIRM {
+        if t.dialog == SWITCH { t.local = 1 - t.local }
+        if t.dialog == NEW_GAME || t.dialog == SWITCH || t.dialog == REPLAY { restart(mut t, mut g) }
+        else if t.dialog == RESIGN {
+            if g.outcome == 0 { end_game(mut g, 4 - t.resign_side) }
+            t.dialog = 0
+            t.parent = 0
+        }
+    } else if op == PAUSE {
+        if t.online != 0 { return if g.outcome == 0 { 2 } else { 4 } }
+        if g.outcome != 0 { t.dialog = REPLAY }
+        else { t.paused = 1 - t.paused }
+    } else if op == QUICK {
+        if t.online != 0 { return 3 }
+        if t.local != 0 {
+            if t.layout.touch == 0 { return 0 }
+            t.side = 1 - t.side
+            t.focus_side = t.side
+            t.selected = [NONE; 2]
+            t.error = 0
+            return 5
+        }
+        t.level = (t.level + 1) % 3
+        t.cpu_at = std.num.max(g.now, START) + cadence(t.level)
+    } else if op == FLIP { t.flipped = 1 - t.flipped }
+    else if op == CLEAR { t.selected = [NONE; 2] }
+    else if op == CYCLE || op >= PRESET {
+        let side = if t.online == 0 && op >= PRESET + 4 { 1 } else { t.side }
+        let j = side.to_u64()
+        let kind = if op == CYCLE {
+            if t.presets[j] == KNIGHT { QUEEN } else { t.presets[j] - 1 }
+        } else { QUEEN - (op - PRESET) % 4 }
+        t.presets[j] = kind
+        preset(mut g, side, kind)
+        t.error = 9
+        t.error_until = g.now + 1700
+        t.focus_side = side
+    } else if op == NEXT { t.page = (t.page + 1) % 6 }
+    else if op == PREV { t.page = (t.page + 5) % 6 }
+    else if (op >= MENU && op <= RESIGN) || op == SHORTCUTS {
+        if t.online != 0 && (op == RESIGN || op == NEW_GAME || op == SWITCH) { return 3 }
+        if t.dialog != RULES && t.dialog != MOVEMENT && t.dialog != SHORTCUTS { t.parent = t.dialog }
+        t.dialog = op
+        t.page = 0
+    }
+    0
+}
+
+priv fn issue(mut t: Table, mut g: Game, mut data: [f64], side: u32) -> u32 {
+    let error = command(mut g, side, data)
+    t.error = error
+    t.error_until = g.now + 1500
+    if error == 0 && t.online != 0 { return 1 }
+    0
+}
+
+priv fn trim(mut t: Table, mut g: Game, u: Unit, start: u64, mut data: [f64]) -> u32 {
+    data[0] = 3.0
+    data[1] = u.id.to_f64()
+    data[2] = start.to_f64()
+    data[3] = u.queued.to_f64()
+    for j in 0..u.queued.to_u64() { write_order(mut data, 4 + j * 5, u.queue[j]) }
+    issue(mut t, mut g, mut data, u.piece.side)
+}
+
+priv fn choose(mut t: Table, mut g: Game, side: u32, h: Hex, pos: Point, right: bool, mut data: [f64]) -> u32 {
+    if frozen(t) || g.outcome != 0 { return 0 }
+    let s = side.to_u64()
+    t.focus_side = side
+    t.error = 0
+    let selected = find(g, t.selected[s])
+    if selected < g.count {
+        let u = g.units[selected]
+        if right || t.layout.touch != 0 || (t.online == 0 && side == 1) {
+            for j in 0..u.queued.to_u64() {
+                if u.queue[j].to == h { return trim(mut t, mut g, u, j, mut data) }
+            }
+        }
+        if !right && g.now >= START {
+            let list = targets(g, selected)
+            for j in 0..list.count {
+                let order = list.orders[j]
+                if order.to == h && (order.promotion == 0 || order.promotion == t.presets[s]) {
+                    data[0] = if u.moving() { 2.0 } else { 1.0 }
+                    data[1] = u.id.to_f64()
+                    write_order(mut data, 4, order)
+                    return issue(mut t, mut g, mut data, side)
+                }
+            }
+        }
+    }
+    if right { t.selected[s] = NONE; return 0 }
+    let nearest_id = NONE
+    let range = t.layout.radius * (if t.layout.touch != 0 { ROOT3 / 2.0 } else { 0.72 })
+    for i in 0..g.count {
+        let u = g.units[i]
+        if u.piece.kind == 0 || u.piece.side != side { continue }
+        if !u.moving() {
+            if u.anchor == h { nearest_id = u.id; break }
+        } else {
+            let distance = screen(t, visible_position(t, u)).minus(pos).length()
+            if distance < range { nearest_id = u.id; range = distance }
+        }
+    }
+    if nearest_id != NONE {
+        t.selected[s] = if t.selected[s] == nearest_id { NONE } else { nearest_id }
+        return 0
+    }
+    if selected < g.count {
+        t.error = if g.now < START { COUNTDOWN } else { ILLEGAL }
+        t.error_until = g.now + 1300
+    }
+    0
+}
+
+@export("ui_pointer")
+pub fn pointer(mut t: Table, mut g: Game, mut data: [f64], button: u32,
+    px: f64, py: f64, x: f64, y: f64) -> u32 {
+    t.hover = pick(t, x, y)
+    t.mouse = Point { x, y }
+    if button == 0 || t.layout.small != 0 || t.blocked != 0 || t.focused == 0 { return 0 }
+    let op = hit(t, x, y)
+    if op != hit(t, px, py) { return 0 }
+    if op != 0 {
+        if op == RESIGN { t.resign_side = t.side }
+        return action(mut t, mut g, op)
+    }
+    let h = t.hover
+    if t.dialog != 0 || !h.on_board() || h != pick(t, px, py) { return 0 }
+    let side = t.side
+    choose(mut t, mut g, side, h, Point { x, y }, button == 2, mut data)
+}
+
+@export("ui_key")
+pub fn key(mut t: Table, mut g: Game, mut data: [f64], code: u32, shift: u32) -> u32 {
+    if t.layout.small != 0 || t.blocked != 0 || t.focused == 0 { return 0 }
+    if code == 27 { return action(mut t, mut g, BACK) }
+    if t.dialog != 0 {
+        if code == 13 { return action(mut t, mut g, CONFIRM) }
+        return 0
+    }
+    if code >= 49 && code <= 52 { return action(mut t, mut g, PRESET + shift * 4 + (code - 49)) }
+    if code == 81 && t.online == 0 { t.paused = 1; return 0 }
+    if code == 82 {
+        if shift == 1 && t.local == 0 { return 0 }
+        t.resign_side = shift
+    }
+    let op: u32 = match code {
+        80 => PAUSE, 70 => FLIP, 67 => QUICK, 78 => NEW_GAME,
+        77 => SWITCH, 82 => RESIGN, 72 => RULES, _ => 0,
+    }
+    if op != 0 { return action(mut t, mut g, op) }
+    if frozen(t) || g.outcome != 0 { return 0 }
+    if code == 8 {
+        let s: u64 = if t.local != 0 { 1 } else { t.side.to_u64() }
+        let index = find(g, t.selected[s])
+        if index < g.count && g.units[index].queued != 0 {
+            let u = g.units[index]
+            return trim(mut t, mut g, u, u.queued.to_u64() - 1, mut data)
+        }
+        t.selected[s] = NONE
+    }
+    if t.local == 0 { return 0 }
+    if code == 32 {
+        let h = t.cursor
+        let pos = screen(t, point(h))
+        return choose(mut t, mut g, 1, h, pos, false, mut data)
+    }
+    let sign: i32 = if t.flipped != 0 { -1 } else { 1 }
+    let next = match code {
+        38 => hex(0, -sign), 40 => hex(0, sign), 37 => hex(-sign, 0),
+        39 => hex(sign, 0), 188 => hex(-sign, sign), 190 => hex(sign, -sign), _ => Hex {},
+    }
+    let cursor = hex(t.cursor.q + next.q, t.cursor.r + next.r)
+    if cursor.on_board() { t.cursor = cursor }
+    0
+}

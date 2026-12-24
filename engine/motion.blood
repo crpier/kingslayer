@@ -1,0 +1,206 @@
+namespace chess
+
+// All choreography lives in presentation time. Nothing here mutates the
+// match, routes, or hit regions.
+priv const SCENERY: u32 = 8
+priv const VEIL: u32 = 9
+priv const TAPER: u32 = 19
+priv const CLOT: u32 = 0x21050d
+priv const GARNET: u32 = 0x870f24
+
+// Broad at the base, sharp at the tip. Used for cuts and the small
+// inward-pointing selection marks, never for a legal destination.
+priv fn taper(mut c: Canvas, base: Point, tip: Point, width: f64, color: u32) {
+    add_draw(mut c, Draw { op: TAPER, color, x: base.x.to_f32(), y: base.y.to_f32(),
+        w: tip.x.to_f32(), h: tip.y.to_f32(), size: width.to_f32() })
+}
+
+priv fn phase(ms: u64, period: u64) -> f64 {
+    (ms % period).to_f64() / period.to_f64()
+}
+
+priv fn orbit(p: Point, radius: f64, angle: f64) -> Point {
+    let x = wave(angle + 0.25)
+    let y = wave(angle)
+    let s = radius / (x * x + y * y).sqrt()
+    Point { x: p.x + s * x, y: p.y + s * y }
+}
+
+priv fn veil(mut c: Canvas, x: f64, y: f64, w: f64, h: f64, color: u32, alpha: f64) {
+    add_draw(mut c, Draw { op: VEIL, x: x.to_f32(), y: y.to_f32(), w: w.to_f32(), h: h.to_f32(),
+        color, size: alpha.to_f32() })
+}
+
+priv fn atmosphere(mut c: Canvas, t: Table) {
+    if t.reduced != 0 { return }
+    let l = t.layout
+    // Sample the smoke at 30 Hz; foreground movement runs at display rate.
+    let ms = t.motion_ms / 33 * 33
+    add_draw(mut c, Draw { op: SCENERY, size: (ms.to_f64() / 1000.0).to_f32() })
+    let n: u64 = if l.w < 600.0 { 16 } else { 36 }
+    for i in 0..n {
+        let age = phase(ms + i * 3149, 5200 + (i * 331) % 5300)
+        let drift = wave(age * 1.24 + i.to_f64() * 0.37)
+        let x = 0.024 + phase(i * 391, 997) * 0.952 + drift * 0.024
+        let y = 0.9 - phase(i * 523, 829) * 0.4 - age * 0.44
+        let p = Point { x: x * l.w, y: y * l.h }
+        if (p.x - l.cx).abs() < l.radius * 6.5 && (p.y - l.cy).abs() < l.radius * 6.0 { continue }
+        // Fade embers out before they reach text or controls.
+        let clearance = if l.wide != 0 { l.w - 255.0 - p.x }
+            else if l.touch != 0 { (p.y - 66.0).min(l.h - 140.0 - p.y) }
+            else if p.x < 300.0 || p.x > l.w - 300.0 { p.y.min(l.h - p.y) - 138.0 }
+            else { 40.0 }
+        let light = age * (1.0 - age) * 3.6
+        light *= (clearance / 40.0).clamp(0.0, 1.0)
+        let size = light * (0.65 + phase(i * 41, 97) * 0.9)
+        if size < 0.12 { continue }
+        taper(mut c, p, Point { x: p.x + drift * size, y: p.y - size * 3.4 },
+            size * 1.4, if i % 4 == 0 { BLOOD } else { GARNET })
+    }
+}
+
+// The board closes in toward the center before play. After a capture,
+// neighboring hexes darken in turn, then slowly return to burgundy.
+priv fn tile_shadow(t: Table, g: Game, h: Hex) -> f64 {
+    if t.reduced != 0 { return 0.0 }
+    let now = g.now + t.predicted + t.finish_ms
+    let amount = 0.0
+    if now < START + 250 {
+        let f = now.to_f64() / 1000.0 + h.distance(Hex {}).to_f64() * 0.11
+        let fade = ((3250.0 - now.to_f64()) / 500.0).min(1.0)
+        amount = (0.25 + 0.25 * wave(f)) * fade
+    }
+    for j in 0..t.events {
+        let ev = t.recent[j]
+        if ev.action == ARRIVAL || ev.action == PROMOTION || now < ev.at || now - ev.at >= 1500 { continue }
+        let d = h.distance(ev.tile).to_f64()
+        let age = (now - ev.at).to_f64() - d * 135.0
+        let depth = (age / 190.0).min((1050.0 - age) / 860.0).clamp(0.0, 1.0)
+        amount = amount.max(depth * (1.0 - 0.3 * d))
+    }
+    amount
+}
+
+priv fn dial(mut c: Canvas, p: Point, r: f64, progress: f64) {
+    // The ticks darken clockwise; the number stays still.
+    let n: u64 = if r > 65.0 { 60 } else { 30 }
+    for k in 0..n {
+        let f = k.to_f64() / n.to_f64()
+        let major = k % (n / 6) == 0
+        let start = if major { 0.8 } else { 0.88 }
+        let tint = if f < progress { 0x41232b } else if major { 0xcaaca5 } else { 0x93525b }
+        line(mut c, orbit(p, start * r, f - 0.25), orbit(p, r * 0.932, f - 0.25),
+            if major { 2.4 } else { 1.15 }, tint, false)
+    }
+    taper(mut c, orbit(p, r * 0.985, progress - 0.25), orbit(p, r * 0.74, progress - 0.25),
+        (r * 0.084).max(4.0), BLOOD)
+}
+
+priv fn selection(mut c: Canvas, p: Point, r: f64, tint: u32) {
+    for sign in [-1.0f64, 1.0] {
+        let d = r * sign
+        taper(mut c, Point { x: p.x + 0.93 * d, y: p.y }, Point { x: p.x + 0.47 * d, y: p.y }, r * 0.38, INK)
+        taper(mut c, Point { x: p.x + 0.89 * d, y: p.y }, Point { x: p.x + 0.55 * d, y: p.y }, r * 0.24, tint)
+    }
+}
+
+// Keep the previous leg long enough for the cut to close behind a piece
+// even when its next queued order starts on the same simulation tick.
+@repr(C) @derive(Copy)
+pub struct Cut {
+    id: u64 = 99
+    origin: Hex = Hex {}
+    end: Point = Point {}
+    at: u64 = 0
+}
+
+priv fn trace(mut t: Table, g: Game) {
+    let now = t.motion_ms + t.finish_ms
+    for j in 0..t.cuts.len() {
+        if t.cuts[j].id != NONE && now - t.cuts[j].at >= 460 { t.cuts[j] = Cut {} }
+    }
+    if g.outcome != 0 { return }
+    for i in 0..g.count {
+        let u = g.units[i]
+        if !u.moving() { continue }
+        let slot = t.cuts.len()
+        for j in 0..t.cuts.len() {
+            let cut = t.cuts[j]
+            if cut.id == u.id && cut.origin == u.anchor { slot = j; break }
+            if cut.id == NONE { slot = j }
+        }
+        if slot < t.cuts.len() {
+            t.cuts[slot] = Cut { id: u.id, origin: u.anchor, end: visible_position(t, u), at: now }
+        }
+    }
+}
+
+priv fn blood_trails(mut c: Canvas, t: Table) {
+    let r = t.layout.radius
+    for i in 0..t.cuts.len() {
+        let cut = t.cuts[i]
+        if cut.id == NONE { continue }
+        let head = screen(t, cut.end)
+        let tail = screen(t, point(cut.origin)).minus(head)
+        let length = tail.length()
+        if length < 1.0 { continue }
+        let fade = 1.0 - (t.motion_ms + t.finish_ms - cut.at).to_f64() / 460.0
+        let reach = fade * (2.0 - fade)
+        let size = r * fade * (length / r).min(1.0)
+        let end = Point { x: head.x + tail.x * reach, y: head.y + tail.y * reach }
+        taper(mut c, head, end, size * 0.55, CLOT)
+        taper(mut c, head, end, size * 0.31, GARNET)
+        let nx = tail.y / length
+        let ny = -tail.x / length
+        let lip = Point { x: head.x + nx * size * 0.125, y: head.y + ny * size * 0.125 }
+        taper(mut c, lip, end, size * 0.07, 0xb61c31)
+        // Specks stay put along the path instead of orbiting the unit.
+        for j in 0..9 {
+            let seed = cut.id * 31 + j * 47
+            let d = r * (0.14 + 0.31 * j.to_f64())
+            if d >= length { break }
+            let offset = wave(seed.to_f64() * 0.117) * size * 0.26
+            let p = Point { x: end.x + ny * d * reach + nx * offset, y: end.y - nx * d * reach + ny * offset }
+            shape(mut c, 3, p, size * (0.025 + 0.036 * phase(seed, 17)), 0.0, if j % 3 == 0 { CLOT } else { 0xa6162b })
+        }
+    }
+}
+
+priv fn stains(mut c: Canvas, t: Table, g: Game) {
+    let now = g.now + t.predicted + t.finish_ms
+    let r = t.layout.radius
+    for i in 0..t.events {
+        let ev = t.recent[i]
+        if now < ev.at || now - ev.at >= 1500 { continue }
+        let age = (now - ev.at).to_f64()
+        let p = screen(t, point(ev.tile))
+        if ev.action == ARRIVAL || ev.action == PROMOTION {
+            if age < 370.0 { shape(mut c, GLOW, p, r * 1.1, 0.78 * (1.0 - age / 370.0), CLOT) }
+            continue
+        }
+        let growth = (age / 420.0).min(1.0)
+        let spread = growth * (2.0 - growth)
+        let fade = ((1500.0 - age) / 920.0).min(1.0)
+        let seed = ev.piece.side.to_f64() * 0.42 + phase(ev.at, 131)
+        shape(mut c, GLOW, p, r * 1.85, fade, CLOT)
+        // Overlapping pools with a one-sided smear. The smaller drops
+        // separate from the main stain and dry first.
+        let pool = r * fade * (0.28 + 0.72 * spread)
+        for k in 0..12 {
+            let a = seed + k.to_f64() * 0.382
+            let reach = 0.18 + phase(k * 29, 47) * 0.52
+            let center = orbit(p, reach * pool, a)
+            let size = pool * (0.21 + phase(k * 11, 19) * 0.23)
+            shape(mut c, 3, center, size, 0.0, if k % 3 == 0 { 0x590616 } else { 0x36030e })
+        }
+        for k in 0..21 {
+            let a = seed + wave(k.to_f64() * 0.411) * 0.133
+            let reach = 0.64 + phase(k * 41, 67) * 1.46
+            let tip = orbit(p, r * reach * spread, a)
+            let size = r * fade * fade * (0.023 + phase(k * 17, 31) * 0.069)
+            let color = if k % 3 == 0 { CLOT } else { GARNET }
+            if k % 5 == 0 { taper(mut c, p, tip, size * 3.7, color) }
+            shape(mut c, 3, tip, size, 0.0, color)
+        }
+    }
+}

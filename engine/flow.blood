@@ -1,0 +1,95 @@
+namespace chess
+
+// A cycle in turns. The cubic has a continuous slope at the joins and
+// needs no host math imports in the shared browser/Worker module.
+priv fn wave(turns: f64) -> f64 {
+    let f = turns - turns.to_i64().to_f64()
+    if f < 0.0 { f += 1.0 }
+    let x = 1.0 - (f * 4.0 - 2.0).abs()
+    x * (1.5 - 0.5 * x * x)
+}
+
+priv fn flow(x: f64, y: f64, seconds: f64, title: bool) -> Point {
+    let edge = (x.min(1.0 - x).min(y).min(1.0 - y) * 12.0).clamp(0.0, 1.0)
+    let mask = edge
+    if title {
+        // Pin the king's silhouette and the thin, circular eclipse.
+        let dx = (x - 0.744) * 1.778
+        let dy = y - 0.294
+        let ring = ((dx * dx + dy * dy).sqrt() - 0.239).abs()
+        mask *= ((dx.abs() - 0.124) * 14.0).clamp(0.0, 1.0)
+        mask *= ((ring - 0.021) * 15.0).clamp(0.0, 1.0)
+        mask *= ((0.74 - y) * 12.0).clamp(0.0, 1.0)
+    }
+    let a = wave(x * 1.7 + y * 1.45 + seconds * 0.067)
+    let b = wave(y * 3.4 - x * 2.4 + seconds * 0.116 + a * 0.16)
+    let curl = wave(x * 5.2 + y * 4.0 + seconds * 0.19 + b * 0.21)
+    Point {
+        x: mask * (0.017 * a + 0.009 * b + 0.003 * curl),
+        y: mask * (0.026 * wave(x * 2.3 - y + seconds * 0.09 + b * 0.13) - 0.012 * b + 0.005 * curl),
+    }
+}
+
+// Interpolate paired channels, independent of RGBA vs Cairo's BGRA order.
+priv fn mix_pixels(a: u32, b: u32, weight: u32) -> u32 {
+    let m = 0xff00ffu32
+    let rb = ((a & m) * (256 - weight) + (b & m) * weight) >> 8
+    let green = (a & 0xff00) * (256 - weight) + (b & 0xff00) * weight
+    0xff000000u32 | (rb & m) | ((green >> 8) & 0xff00)
+}
+
+// Warp only the artwork, on a coarse displacement grid. Both hosts keep
+// the source in the first half of the slice and reuse the output half.
+@export("ui_flow")
+pub fn warp(mut pixels: [u32], width: u32, height: u32, seconds: f64, title: u32) {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    if w < 2 || h < 2 || w * h > pixels.len() / 2 { return }
+    let fw = w.to_f64()
+    let fh = h.to_f64()
+    for by in 0..((h + 15) / 16) {
+        let y0 = by * 16
+        let top = Point {}
+        let bottom = Point {}
+        for bx in 0..((w + 15) / 16) {
+            let x0 = bx * 16
+            let x1 = std.num.min(x0 + 16, w)
+            let right = flow(x1.to_f64() / fw, y0.to_f64() / fh, seconds, title != 0)
+            let below = flow(x1.to_f64() / fw, (y0 + 16).to_f64() / fh, seconds, title != 0)
+            for y in y0..std.num.min(y0 + 16, h) {
+                let f = (y - y0).to_f64() / 16.0
+                let dx = top.x + f * (bottom.x - top.x)
+                let dy = top.y + f * (bottom.y - top.y)
+                let step_x = (right.x + f * (below.x - right.x) - dx) * fw / 16.0
+                let step_y = (right.y + f * (below.y - right.y) - dy) * fh / 16.0
+                let sx = x0.to_f64() + dx * fw
+                let sy = y.to_f64() + dy * fh
+                if title != 0 && y.to_f64() > 0.76 * fh {
+                    let v = y.to_f64() / fh
+                    let depth = ((v - 0.76) * 7.0).min(1.0)
+                    sx += depth * fw * (0.004 * wave(v * 18.0 - seconds * 0.49) + 0.002 * wave(v * 41.0 + seconds * 0.67))
+                    sy += depth * fh * 0.002 * wave(v * 14.0 - seconds * 0.35)
+                } else if dx == 0.0 && dy == 0.0 && step_x == 0.0 && step_y == 0.0 {
+                    for x in x0..x1 { pixels[w * h + y * w + x] = pixels[y * w + x] }
+                    continue
+                }
+                let ix = (sx * 65536.0).to_i64()
+                let iy = (sy * 65536.0).to_i64()
+                let du = ((1.0 + step_x) * 65536.0).to_i64()
+                let dv = (step_y * 65536.0).to_i64()
+                for x in x0..x1 {
+                    let u = std.num.min(std.num.max(ix >> 8, 0).to_u64(), (w - 1) * 256 - 1)
+                    let v = std.num.min(std.num.max(iy >> 8, 0).to_u64(), (h - 1) * 256 - 1)
+                    let i = (v >> 8) * w + (u >> 8)
+                    let a = mix_pixels(pixels[i], pixels[i + 1], (u % 256).to_u32())
+                    let b = mix_pixels(pixels[i + w], pixels[i + w + 1], (u % 256).to_u32())
+                    pixels[w * h + y * w + x] = mix_pixels(a, b, (v % 256).to_u32())
+                    ix += du
+                    iy += dv
+                }
+            }
+            top = right
+            bottom = below
+        }
+    }
+}

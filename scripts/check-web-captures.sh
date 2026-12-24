@@ -1,49 +1,88 @@
 #!/usr/bin/env bash
 # Fail-closed assertions on canvas screenshots from the headless public-input audit.
 set -euo pipefail
-[[ $# = 1 ]] || { echo "Usage: $0 CAPTURE_DIRECTORY" >&2; exit 2; }
-for tool in magick tesseract; do command -v "$tool" >/dev/null || { echo "$tool is required." >&2; exit 2; }; done
-out="$1"
-mkdir -p "$out/ocr"
-assert() {
-  local name="$1" expected="$2" region="${3:-hud}" width height crop actual
-  [[ -f "$out/$name.png" ]] || { echo "Missing web capture: $name" >&2; exit 1; }
-  width="$(magick identify -format '%w' "$out/$name.png")"
-  height="$(magick identify -format '%h' "$out/$name.png")"
-  if [[ "$region" = hud ]]; then crop="290x305+$((width-325))+35"; else crop="${width}x${height}+0+0"; fi
-  magick "$out/$name.png" -crop "$crop" +repage -alpha off -resize 400% -negate -colorspace Gray "$out/ocr/$name-$region.png"
-  tesseract "$out/ocr/$name-$region.png" stdout --psm 11 > "$out/ocr/$name-$region.txt" 2> "$out/ocr/$name-$region.log"
-  actual="$(tr -d '[:space:]' < "$out/ocr/$name-$region.txt" | tr '[:upper:]' '[:lower:]')"
-  [[ "$actual" = *"$expected"* ]] || { echo "Web HUD assertion failed: $name expected $expected; OCR: $actual" >&2; exit 1; }
-}
-assert unfocused 'paused:focuslost'
-assert opening 'white:wait/startsin'
-assert selected 'pawn(ready)'
-assert selected 'white:ready/2freeslots'
-assert paused-before 'white:1/2movesinflight'
-assert paused-before 'paused'
+# Reuse native logical-pixel regions. Playwright takes these with scale: 'css'.
+source "$(dirname "$0")/check-native-captures.sh"
+setup "$@"
+
+match unfocused pause '^paused:focuslost$'
+match unfocused refocus '^clicktheboardtorefocus[.]$'
+participant_power unfocused white 6
+participant_power unfocused black 6
+opening
+check_board selected
+match selected inspector '^whitepawn\(ready\)$'
+match selected inspector-power '^power1$'
+match selected white-cost '^cost1$'
+participant_power selected white 6
+timing_dependent_power selected black '[2-6]'
+preview
+
+# This click is on a legal destination with a White pawn already selected.
+# It must restore focus without firing; a second click must fire exactly once.
+match refocus-click inspector '^whitepawn\(ready\)$'
+match refocus-click inspector-power '^power1$'
+participant_power refocus-click white 6
+timing_dependent_power refocus-click black '[2-6]'
+match paused-before inspector '^whitepawn\(committed\)$'
+participant_power paused-before white 5
+timing_dependent_power paused-before black '[2-6]'
+match paused-before pause '^paused$'
 cmp "$out/paused-before.png" "$out/paused-after.png"
-assert bot-playing 'black' full
-bot_text="$(tr -d '[:space:]' < "$out/ocr/bot-playing-full.txt" | tr '[:upper:]' '[:lower:]')"
-[[ "$bot_text" =~ black:1/2movesinflight|black(pawn|knight|bishop|rook|queen|king)arrivedat ]] || {
-  echo "No rendered evidence of a CPU reply: $bot_text" >&2; exit 1;
-}
-assert cpu-normal 'cpu:normal'
-assert cpu-hard 'cpu:hard'
-assert cpu-easy 'cpu:easy'
-assert rules 'thehexchessfieldguide' full
-assert local-orders 'local'
-assert local-orders 'twoplayers'
-assert local-orders 'white:1/2movesinflight'
-assert local-orders 'black:1/2movesinflight'
+
+promotion_preset
+# An actual White order is still in flight under the paused sheet. Compare
+# the whole frame across returns, including its position and remaining time.
+participant_power match-menu white 5
+match menu-rules guide '^kingslayerfieldguide$'
+match menu-confirm confirmation '^startanewgame\?$'
+match menu-confirm-again confirmation '^startanewgame\?$'
+for frame in match-menu-held menu-rules-back menu-confirm-cancel menu-confirm-escape; do
+  cmp "$out/match-menu.png" "$out/$frame.png"
+done
+# On returning to the board, an arrival can legitimately replace the brief
+# promotion notice. The sheet itself must show the change and then close.
+check_board promotion-applied
+# Resume must let the frozen order finish without any additional pause key.
+participant_power bot-playing white 6
+# Black can be in flight or have already landed when the asynchronous CPU
+# screenshot arrives. With all power free, still require a Black arrival.
+bot_power="$(timing_dependent_power bot-playing black '[2-6]' report)"
+if [[ "$bot_power" = 6 ]]; then
+  match bot-playing feedback 'black(pawn|knight|bishop|rook|queen|king)arrivedat'
+fi
+assert cpu-normal cpu 'cpu:normal'
+assert cpu-hard cpu 'cpu:hard'
+assert cpu-easy cpu 'cpu:easy'
+match rules guide '^kingslayerfieldguide$'
+match rules guide-power '^sixpowerperside$'
+
+local_players local-orders
+match local-orders pause '^paused$'
+participant_power local-orders white 5
+participant_power local-orders black 5
 cmp "$out/blur-before.png" "$out/blur-after.png"
-assert focus-before 'paused:focuslost'
-assert focus-before 'black:1/2movesinflight'
+match blur-before pause '^paused$'
+match focus-before pause '^paused:focuslost$'
+participant_power focus-before white 5
+participant_power focus-before black 5
 cmp "$out/focus-before.png" "$out/focus-after.png"
-assert minimum 'local'
-assert minimum 'twoplayers'
-assert too-small 'pleasewidenthewindowtoplay' full
-assert q-paused 'paused'
-assert density-changed-selected 'pawn(ready)'
-assert density-changed-move 'white:1/2movesinflight'
-echo 'Web canvas assertions passed: loading, ready, movement, levels, rules, both sides, pause, focus, compact resize, undersized pause, Q.'
+
+local_players minimum
+check_board minimum
+match minimum clock '^[0-9]{2}:[0-9]{2}$'
+match too-small small-title '^moreroomneeded$'
+small_text="$(text too-small small-detail)"
+[[ "$small_text" = *'yourgameispaused'* && "$small_text" = *'1000x640'* ]] ||
+  fail "too-small resize and pause guidance; OCR: $small_text"
+match q-paused pause '^paused$'
+local_players fullscreen
+match fullscreen clock '^[0-9]{2}:[0-9]{2}$'
+local_players density-changed-selected
+match density-changed-selected inspector '^whitepawn\(ready\)$'
+match density-changed-selected inspector-power '^power1$'
+participant_power density-changed-selected white 6
+participant_power density-changed-selected black 6
+participant_power density-changed-move white 5
+participant_power density-changed-move black 6
+echo 'Web canvas assertions passed: on-board countdown and route ETA, available power and idle selection cost, focus-only click, movement and landing timers, frozen menu returns and resume, promotion, CPU levels/reply, rules, both sides, pause and focus, resize, Q, fullscreen, and fractional DPR.'

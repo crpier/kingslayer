@@ -1,0 +1,208 @@
+namespace chess
+
+priv const CONTACT: f64 = 0.25
+priv const ARRIVAL: u32 = 1
+priv const CAPTURE: u32 = 2
+priv const INTERCEPTION: u32 = 3
+priv const OVERPOWERED: u32 = 4
+priv const PROMOTION: u32 = 5
+priv const DROPPED: u32 = 6
+
+@repr(C) @derive(Copy)
+pub struct Event {
+    at: u64 = 0
+    tile: Hex = Hex {}
+    piece: Piece = Piece {}
+    action: u32 = 0
+    winner: u32 = 0
+}
+
+// Between external commands a unit can arrive three times, promote once
+// and die once. A failed continuation replaces a possible arrival.
+@repr(C)
+pub struct Log {
+    events: [Event; 455] = [Event {}; 455]
+    count: u64 = 0
+}
+
+priv fn record(mut log: Log, at: u64, tile: Hex, piece: Piece, action: u32, winner: u32) {
+    log.events[log.count] = Event { at, tile, piece, action, winner }
+    log.count += 1
+}
+
+priv fn nearest(x: f64) -> f64 {
+    if x < 0.0 { (x - 0.5).to_i32().to_f64() } else { (x + 0.5).to_i32().to_f64() }
+}
+
+priv fn tile_at(pos: Point) -> Hex {
+    let q = pos.x * 2.0 / ROOT3
+    let r = pos.y - q / 2.0
+    let s = -q - r
+    let iq = nearest(q)
+    let ir = nearest(r)
+    let rounded_s = nearest(s)
+    let dq = (q - iq).abs()
+    let dr = (r - ir).abs()
+    let ds = (s - rounded_s).abs()
+    if dq > dr && dq > ds { iq = -ir - rounded_s }
+    else if dr > ds { ir = -iq - rounded_s }
+    hex(iq.to_i32(), ir.to_i32())
+}
+
+priv fn end_game(mut game: Game, outcome: u32) {
+    game.outcome = outcome
+    for i in 0..game.count { game.units[i].queued = 0 }
+}
+
+priv fn resolve(mut game: Game) {
+    let kings: u32 = 0
+    for i in 0..game.count {
+        let p = game.units[i].piece
+        if p.kind == KING { kings |= if p.side == WHITE { 1 } else { 2 } }
+    }
+    if kings == 0 { end_game(mut game, 5) }
+    else if kings != 3 { end_game(mut game, kings) }
+    else if game.now >= game.progress + QUIET { end_game(mut game, 6) }
+}
+
+priv fn travel(mut u: Unit) -> bool {
+    let target = point(u.route.tiles[0])
+    let delta = target.minus(u.pos)
+    let d = delta.length()
+    let step = (u.speed * 0.02).min(d)
+    if d > 0.000001 {
+        u.pos.x += delta.x * step / d
+        u.pos.y += delta.y * step / d
+    }
+    target.minus(u.pos).length() < 0.00001
+}
+
+// Closest point of the relative motion segment over this entire tick.
+priv fn contact(old: Point, current: Point) -> bool {
+    let delta = current.minus(old)
+    let len = delta.dot(delta)
+    let t = if len > 0.0 { (-old.dot(delta) / len).clamp(0.0, 1.0) } else { 0.0 }
+    let near = Point { x: old.x + t * delta.x, y: old.y + t * delta.y }
+    near.length() <= CONTACT
+}
+
+@derive(Copy)
+priv struct Loss { action: u32 = 0, winner: u32 = 0 }
+
+priv fn clash(mut loss: Loss, own: u32, rival: u32) {
+    if power(rival) == power(own) && loss.action == 0 {
+        loss.action = INTERCEPTION
+    }
+    if power(rival) > power(own) && (loss.winner == 0 || power(rival) > power(loss.winner)) {
+        loss.action = OVERPOWERED
+        loss.winner = rival
+    }
+}
+
+priv fn tick(mut game: Game, mut log: Log) {
+    let old = [Point {}; 91]
+    let arrived = [false; 91]
+    let airborne = [false; 91]
+    let lost = [Loss {}; 91]
+    let promoted = [false; 91]
+    for i in 0..game.count {
+        let u = game.units[i]
+        if !u.moving() { continue }
+        old[i] = u.pos
+        airborne[i] = u.piece.kind == KNIGHT && point(u.route.goal()).minus(u.pos).length() > CONTACT
+        arrived[i] = travel(mut game.units[i])
+    }
+    // All moving contacts resolve against the same set of survivors from
+    // the previous tick, even when three or more pieces meet.
+    for i in 0..game.count {
+        let a = game.units[i]
+        if !a.moving() || airborne[i] { continue }
+        for j in (i + 1)..game.count {
+            let b = game.units[j]
+            if !b.moving() || airborne[j] || a.piece.side == b.piece.side { continue }
+            if contact(old[i].minus(old[j]), a.pos.minus(b.pos)) {
+                clash(mut lost[i], a.piece.kind, b.piece.kind)
+                clash(mut lost[j], b.piece.kind, a.piece.kind)
+            }
+        }
+    }
+    // A surviving mover captures only on reaching an occupied waypoint.
+    for i in 0..game.count {
+        if !arrived[i] || lost[i].action != 0 { continue }
+        let a = game.units[i]
+        for j in 0..game.count {
+            let b = game.units[j]
+            if !b.moving() && b.piece.kind != 0 && b.piece.side != a.piece.side &&
+                b.anchor == a.route.tiles[0] {
+                lost[j].action = CAPTURE
+                game.units[i].route.count = 1
+            }
+        }
+    }
+    for i in 0..game.count {
+        if lost[i].action == 0 { continue }
+        let u = game.units[i]
+        game.losses[u.piece.side.to_u64()] += 1
+        game.progress = game.now
+        record(mut log, game.now, tile_at(u.pos), u.piece, lost[i].action, lost[i].winner)
+        game.units[i] = Unit {}
+    }
+    for i in 0..game.count {
+        if !arrived[i] || lost[i].action != 0 { continue }
+        let u = game.units[i]
+        u.anchor = u.route.tiles[0]
+        u.pos = point(u.anchor)
+        u.route.count -= 1
+        for j in 0..u.route.count { u.route.tiles[j] = u.route.tiles[j + 1] }
+        if u.piece.kind == PAWN { game.progress = game.now }
+        if !u.moving() {
+            if u.piece.promotes(u.anchor) {
+                u.piece.kind = u.promotion
+                promoted[i] = true
+                record(mut log, game.now, u.anchor, u.piece, PROMOTION, 0)
+            }
+            record(mut log, game.now, u.anchor, u.piece, ARRIVAL, 0)
+        }
+        game.units[i] = u
+    }
+    resolve(mut game)
+    if game.outcome != 0 { return }
+    // Reuse unchanged power first, then let newly promoted pieces compete
+    // for the remaining budget. Stable ID order breaks ties in each pass.
+    for changed in [false, true] {
+        for i in 0..game.count {
+            let u = game.units[i]
+            if u.moving() || u.queued == 0 || promoted[i] != changed { continue }
+            let next = u.queue[0]
+            if submit(mut game, i, next, false) == 0 {
+                game.units[i].queue[0] = u.queue[1]
+                game.units[i].queued -= 1
+            } else {
+                record(mut log, game.now, next.to, u.piece, DROPPED, 0)
+                game.units[i].queued = 0
+            }
+        }
+    }
+}
+
+priv fn advance(mut game: Game, ms: u64, mut log: Log) {
+    if game.outcome != 0 { return }
+    let target = game.now + std.num.min(ms, std.u64.MAX - game.now)
+    let clock = game.now / STEP * STEP
+    while target - clock >= STEP {
+        let active = false
+        for i in 0..game.count {
+            if game.units[i].moving() { active = true; break }
+        }
+        if !active {
+            game.now = std.num.min(target / STEP * STEP, game.progress + QUIET)
+            resolve(mut game)
+            break
+        }
+        clock += STEP
+        game.now = clock
+        if clock > START { tick(mut game, mut log) }
+        if game.outcome != 0 { return }
+    }
+    if game.outcome == 0 { game.now = target }
+}

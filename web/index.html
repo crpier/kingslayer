@@ -3,43 +3,506 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <title>Hex Chess</title>
-  <link rel="icon" href="data:,">
+  <meta name="theme-color" content="#080b10">
+  <title>KINGSLAYER</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath fill='%23ef213b' d='M1 7l10 8 5-12 5 12 10-8-5 15H6zm6 17h18v3H7z'/%3E%3C/svg%3E">
+  <link rel="preload" href="title.webp" as="image">
   <style>
-    :root { color-scheme: dark; font-family: system-ui, sans-serif; background: #131b23; color: #e8ece8; }
-    * { box-sizing: border-box; }
-    body { margin: 0; height: 100dvh; display: flex; flex-direction: column; overflow: hidden; }
-    header { display: flex; align-items: center; gap: 20px; padding: 10px 24px; flex: 0 0 auto; }
-    h1 { font-size: 18px; margin: 0; font-weight: 600; }
-    #status { flex: 1; font-size: 14px; color: #95a9b1; }
-    button { font: inherit; font-size: 14px; color: #e8ece8; background: #1d2832; border: 1px solid #526570; border-radius: 5px; padding: 7px 12px; cursor: pointer; }
-    button:focus-visible, canvas:focus-visible { outline: 2px solid #6fd3b3; outline-offset: -2px; }
-    #stage { flex: 1 1 auto; min-height: 0; width: 100%; overflow: hidden; }
-    canvas { display: block; border: 0; }
-    footer { flex: 0 0 auto; padding: 8px 24px; font-size: 13px; color: #95a9b1; }
-    body:fullscreen header, body:fullscreen footer { display: none; }
+    @font-face { font-family: Bodoni; src: url(BodoniModa.ttf); font-weight: 400 900; font-display: swap; }
+    @font-face { font-family: Plex; src: url(IBMPlexMono-Medium.ttf); font-display: swap; }
+    :root {
+      color-scheme: dark;
+      font-family: Plex, monospace;
+      --ink: #080b10;
+      --ivory: #fff5e9;
+      --muted: #c3cbd3;
+      --border: #647386;
+      --focus: #fff4ea;
+      background: var(--ink);
+      color: var(--ivory);
+    }
+    *, *::before, *::after { box-sizing: border-box; }
+    body {
+      margin: 0;
+      height: 100vh;
+      height: 100dvh;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+      background: var(--ink);
+    }
+    [hidden] { display: none !important; }
+    .utility {
+      flex: 0 0 40px;
+      min-width: 0;
+      min-height: 0;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding-inline: 16px 8px;
+      background: var(--ink);
+    }
+    body:not([data-board-active]) .utility { display: none; }
+    .wordmark {
+      flex: none;
+      margin: 0;
+      color: var(--ivory);
+      white-space: nowrap;
+      font: 700 .95rem/1 Bodoni, serif;
+    }
+    #status {
+      flex: 1 1 auto;
+      min-width: 0;
+      color: var(--muted);
+      font-size: .75rem;
+      line-height: 1.25;
+      text-align: center;
+      text-wrap: balance;
+      overflow-wrap: anywhere;
+    }
+    /* The live region still announces these states; neither needs a visual duplicate. */
+    #status[data-state="focused"], #status[data-state="error"] {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+      white-space: nowrap;
+    }
+    #status[data-state="notice"] { color: var(--ivory); }
+    button { font: inherit; color: var(--ivory); cursor: pointer; }
+    button:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+    #fullscreen {
+      flex: 0 0 34px;
+      width: 34px;
+      height: 30px;
+      margin-inline-start: auto;
+      display: grid;
+      place-items: center;
+      padding: 0;
+      border: 0;
+      border-radius: 2px;
+      color: var(--muted);
+      background: transparent;
+    }
+    #fullscreen:hover { color: var(--ivory); background: #ffffff10; }
+    #fullscreen svg { width: 17px; height: 17px; }
+    #fullscreen .collapse { display: none; }
+    body:fullscreen #fullscreen .expand { display: none; }
+    body:fullscreen #fullscreen .collapse { display: inline; }
+    #stage { position: relative; flex: 1 1 0; min-height: 0; width: 100%; overflow: hidden; isolation: isolate; background: url(scenery.png) center / cover; }
+    canvas { display: block; width: 100%; height: 100%; border: 0; }
+    canvas:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+    canvas[inert] { visibility: hidden; }
+    #stage:not([data-board-painted]) canvas { opacity: 0; }
+    body:has(#online-panel[open]) .interlude-copy { visibility: hidden; }
+    .interlude {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      overflow: auto;
+      padding: clamp(16px, 5vmin, 50px);
+      text-align: center;
+    }
+    .interlude-copy { width: min(100%, 430px); margin: auto; }
+    .interlude h2 { margin: 0; font: 400 clamp(1.7rem, 5vmin, 3rem)/1.07 Georgia, serif; text-wrap: balance; }
+    .interlude-detail { margin: 12px 0 0; color: var(--muted); font-size: .875rem; line-height: 1.55; }
+    #retry {
+      min-height: 44px;
+      margin-top: 20px;
+      padding: 0 18px;
+    }
+    /* In fullscreen, give the focused board every pixel. Shift+Tab or losing
+       game focus reveals the strip in flow, never over the canvas. */
+    body:fullscreen:not([data-online-room]) .utility:has(#status[data-state="focused"]):not(:focus-within) {
+      flex-basis: 0;
+      overflow: clip;
+    }
+    /* Same short and wide paint impressions as the board. Only the paint
+       extends beyond the control; keep hit and keyboard focus boxes intact. */
+    button:not(#fullscreen) {
+      position: relative;
+      isolation: isolate;
+      border: 0;
+      background: transparent;
+      -webkit-tap-highlight-color: transparent;
+      text-shadow: 0 1px 3px #100209;
+      --row: 0%;
+      --col: 0%;
+      --scale: 400%;
+    }
+    button:not(#fullscreen)::before, button:not(#fullscreen)::after {
+      content: '';
+      position: absolute;
+      inset: -3px;
+      pointer-events: none;
+      z-index: -1;
+      background: url(buttons.png) var(--col) var(--row) / var(--scale) 600% no-repeat;
+    }
+    button:not(#fullscreen)::after {
+      background-position-y: calc(var(--row) + 60%);
+      /* Drag an uneven edge across the stroke, like a splayed brush. */
+      --edge: 0%;
+      clip-path: polygon(0 0, var(--edge) 0, calc(var(--edge) - 8%) 24%,
+        calc(var(--edge) - 2%) 20%, calc(var(--edge) - 7%) 43%, var(--edge) 38%,
+        calc(var(--edge) - 10%) 69%, calc(var(--edge) - 3%) 63%,
+        calc(var(--edge) - 6%) 85%, var(--edge) 82%, calc(var(--edge) - 7%) 100%, 0 100%);
+    }
+    button:not(#fullscreen):enabled:is(:focus-visible, :active)::after { --edge: 110%; }
+    button:not(#fullscreen):enabled:active::after { transition: none; }
+    @media (hover: hover) {
+      button:not(#fullscreen):enabled:hover::after { --edge: 110%; }
+    }
+    /* A pointer press can reveal the focus hint before the click fires.
+       Keep the two toolbar buttons anchored during that layout change. */
+    #online { flex: none; margin-inline-start: auto; padding: 0 10px; min-height: 30px; font-size: .75rem; white-space: nowrap; }
+    #online:not([hidden]) + #fullscreen { margin-inline-start: 0; }
+    @media (max-width: 380px) {
+      .wordmark { font-size: .75rem; }
+      #status, #online-status { font-size: .625rem; }
+    }
+    #online-status {
+      flex: 1 1 auto;
+      min-width: 0;
+      color: var(--muted);
+      font-size: .75rem;
+      line-height: 1.15;
+      text-align: center;
+      text-wrap: balance;
+    }
+    body[data-online-room] #status[data-state="ready"] {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+      white-space: nowrap;
+    }
+    #online-panel {
+      width: min(440px, calc(100% - 24px - env(safe-area-inset-left) - env(safe-area-inset-right)));
+      max-height: calc(100dvh - 24px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+      padding: clamp(16px, 5vw, 29px);
+      overflow: auto;
+      overscroll-behavior: contain;
+      border: 1px solid var(--border);
+      border-radius: 2px;
+      color: var(--ivory);
+      background: linear-gradient(160deg, #1d242d, #101419 64%);
+      box-shadow: 0 16px 70px #030103db;
+    }
+    #online-panel::backdrop { background: #070507cf; }
+    .room-eyebrow {
+      display: flex;
+      align-items: center;
+      gap: .6rem;
+      margin: 0 0 .65rem;
+      color: #ff6671;
+      font-size: .6875rem;
+      font-weight: 650;
+      letter-spacing: .15em;
+      text-transform: uppercase;
+    }
+    .room-eyebrow svg { width: 19px; height: 22px; }
+    #online-title { margin: 0; font: 650 clamp(1.7rem, 7vw, 2.45rem)/1.08 Bodoni, serif; text-wrap: balance; }
+    #online-title:focus { outline: none; }
+    #online-detail, #online-feedback { margin: .65rem 0 0; font-size: .875rem; line-height: 1.5; color: var(--muted); }
+    #online-feedback { color: #ffacb3; overflow-wrap: anywhere; }
+    .room-seats { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin: 16px 0 0; }
+    .room-seats > div { padding: 9px 10px; border: 1px solid var(--border); border-radius: 2px; background: var(--ink); }
+    .room-seats dt { display: flex; align-items: center; gap: .45rem; font-size: .8125rem; }
+    .room-seats dt::before { content: ''; width: 9px; height: 9px; border: 1px solid #92d4ff; border-radius: 50%; }
+    .room-seats div:first-child dt::before { border-color: var(--ivory); background: var(--ivory); }
+    .room-seats dd { margin: .2rem 0 0; color: var(--muted); font-size: .75rem; }
+    .room-invite { margin-top: 16px; }
+    .room-invite label { color: #dbcfd0; font-size: .75rem; }
+    .room-link { display: flex; gap: 8px; margin-top: 5px; }
+    #online-invite {
+      flex: 1;
+      width: 0;
+      min-width: 0;
+      padding: 8px;
+      background: var(--ink);
+      color: var(--ivory);
+      border: 1px solid var(--border);
+      border-radius: 2px;
+      font-size: .8125rem;
+      text-overflow: ellipsis;
+    }
+    #online-invite:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+    .room-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 18px; }
+    #online-panel button { min-height: 44px; padding: 6px 16px; font-size: .8125rem; }
+    #online-panel .room-primary { --row: 20%; color: #fff7ee; font-weight: 650; }
+    #online-panel button:disabled { opacity: .65; cursor: default; }
+    #online-panel .room-critical { --row: 40%; color: #ffc7c9; }
+    #online-board-status { color: var(--muted); margin: 14px 0 0; font-size: .8125rem; line-height: 1.5; }
+    #online-reload { margin-top: 8px; }
+    #online-panel[data-screen="choose"][open] {
+      position: fixed;
+      inset: 0;
+      display: flex;
+      width: 100%;
+      height: 100%;
+      max-width: none;
+      max-height: none;
+      margin: 0;
+      padding: max(16px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right))
+        max(16px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
+      border: 0;
+      border-radius: 0;
+      background: #020102;
+      box-shadow: none;
+      isolation: isolate;
+      --inset: 9vw;
+    }
+    /* Keep the king at 74% across the screen while the viewport changes. */
+    .title-scene { display: none; }
+    [data-screen="choose"] .title-scene, [data-screen="choose"]::after {
+      display: block;
+      content: '';
+      position: fixed;
+      inset: 0;
+      z-index: -1;
+      pointer-events: none;
+    }
+    [data-screen="choose"] .title-scene {
+      height: min(100dvh, 83vw);
+      width: auto;
+      aspect-ratio: 1672 / 941;
+      inset: 40% auto auto 74%;
+      translate: -74% -40%;
+      background: url(title.webp) center / contain no-repeat;
+      mask-image: linear-gradient(transparent, black 5%, black 93%, transparent), linear-gradient(90deg, black 92%, transparent);
+      mask-composite: intersect;
+    }
+    [data-screen="choose"]::after {
+      background: radial-gradient(ellipse at 74% 46%, #bbd4ff12, transparent 33%);
+      mix-blend-mode: screen;
+    }
+    [data-screen="choose"] .room-content {
+      margin: auto 0 auto calc(var(--inset) - 16px);
+      width: 44vw;
+      padding-block: 36px;
+    }
+    [data-screen="choose"] .room-eyebrow {
+      gap: 14px;
+      letter-spacing: .24em;
+      font: 500 clamp(11px, .94vw, 15px)/1.2 Plex, monospace;
+      color: var(--muted);
+      margin-bottom: clamp(14px, 2.5vh, 30px);
+    }
+    [data-screen="choose"] .room-eyebrow svg { width: 32px; height: 32px; color: #ef394d; }
+    [data-screen="choose"] .room-eyebrow::after {
+      content: '';
+      width: 80px;
+      height: 1px;
+      background: linear-gradient(90deg, #dd1734, transparent);
+    }
+    #online-panel[data-screen="choose"] #online-title {
+      font-size: min(10vw, 18vh);
+      font-weight: 760;
+      line-height: .96;
+      letter-spacing: -.055em;
+      font-variation-settings: "opsz" 16;
+      -webkit-text-stroke: .004em;
+      white-space: nowrap;
+      transform: scaleX(.70);
+      transform-origin: left center;
+      width: max-content;
+      margin-left: -.035em;
+      color: #fff3e9;
+      text-shadow: 0 2px 24px #fff3e914;
+    }
+    #online-panel[data-screen="choose"] #online-detail {
+      color: var(--muted);
+      font-size: clamp(13px, 1.16vw, 20px);
+      letter-spacing: .035em;
+      margin-top: clamp(12px, 2vh, 26px);
+    }
+    [data-screen="choose"] .room-actions {
+      display: grid;
+      gap: 12px;
+      margin-top: clamp(28px, 6vh, 74px);
+      width: min(100%, clamp(340px, 29vw, 500px));
+    }
+    .mode-icon, .credit { display: none; }
+    #online-panel[data-screen="choose"] .mode-choice {
+      display: grid;
+      grid-template-columns: auto minmax(0, 1fr) 22px;
+      align-items: center;
+      gap: 18px;
+      text-align: left;
+      padding: clamp(15px, 2vh, 24px) 9% clamp(15px, 2vh, 24px) 11%;
+      --col: 100%;
+      --scale: 200%;
+      --row: 0%;
+      color: var(--ivory);
+      font-weight: 400;
+    }
+    #online-panel[data-screen="choose"] .mode-choice::before,
+    #online-panel[data-screen="choose"] .mode-choice::after { inset: -10% -4%; }
+    #online-panel[data-screen="choose"] #online-offline {
+      --row: 20%;
+    }
+    [data-screen="choose"] .mode-icon { display: block; width: 30px; height: 30px; }
+    [data-screen="choose"] .mode-label { display: block; font-size: clamp(15px, 1.2vw, 21px); letter-spacing: .1em; text-transform: uppercase; }
+    .mode-note { display: block; margin-top: 4px; font-size: clamp(11px, .86vw, 15px); color: var(--muted); }
+    #online-offline .mode-note { color: #fff1ef; }
+    [data-screen="choose"] .mode-choice > span::after {
+      content: '';
+      position: absolute;
+      right: 9%;
+      top: calc(50% - 8px);
+      width: 22px;
+      height: 16px;
+      background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='22' height='16'%3E%3Cpath d='M1 8h19M13 1l7 7-7 7' stroke='white' stroke-width='1.5' fill='none'/%3E%3C/svg%3E");
+    }
+    [data-screen="choose"] .credit {
+      display: flex;
+      position: absolute;
+      bottom: 5vh;
+      align-items: center;
+      gap: 6px;
+      color: #97898d;
+      text-transform: uppercase;
+      font-size: 10px;
+      letter-spacing: .16em;
+    }
+    .credit b { color: #ef233f; letter-spacing: .04em; font: 900 14px/1 system-ui, sans-serif; }
+    @media (prefers-reduced-motion: no-preference) {
+      [data-screen="choose"] .title-scene { animation: reveal 1.2s ease-out; }
+      [data-screen="choose"]::after { animation: pulse 5s ease-in-out infinite alternate; }
+      [data-screen="choose"] .room-content { animation: stamp .55s ease-out; }
+      #online-panel[open]:not([data-screen="choose"]) { animation: enter .2s ease-out; }
+      button:not(#fullscreen)::after { transition: clip-path .18s ease-out; }
+      [data-screen="choose"] .mode-choice > span::after { transition: transform .2s; }
+      [data-screen="choose"] .mode-choice:is(:hover, :focus-visible) > span::after { transform: translateX(4px); }
+      @keyframes enter { from { opacity: .25; } }
+      @keyframes reveal { from { opacity: .4; transform: scale(1.035); } }
+      @keyframes pulse { from { opacity: .12; } to { opacity: 1; } }
+      @keyframes stamp { from { opacity: 0; transform: translateY(8px); } }
+    }
+    @media (max-aspect-ratio: 1/1), (max-width: 660px) and (min-height: 541px) {
+      [data-screen="choose"] .title-scene {
+        height: 56dvh;
+        inset: 0 auto auto 50%;
+        translate: -74.5% 0;
+        mask-image: linear-gradient(black 68%, transparent), linear-gradient(90deg, black 92%, transparent);
+      }
+      [data-screen="choose"]::after { background: radial-gradient(ellipse at 50% 24%, #bbd4ff12, transparent 36%); }
+      [data-screen="choose"] .room-content { margin: auto; width: min(100%, 480px); text-align: center; padding: 41dvh 0 1vh; }
+      [data-screen="choose"] .room-eyebrow { justify-content: center; margin-bottom: 10px; font-size: 10px; gap: 10px; }
+      [data-screen="choose"] .room-eyebrow::after { display: none; }
+      [data-screen="choose"] .room-eyebrow svg { width: 22px; height: 22px; }
+      #online-panel[data-screen="choose"] #online-title {
+        margin-inline: auto;
+        font-size: min(19vw, 10dvh, 100px);
+        width: 100%;
+        display: flex;
+        justify-content: center;
+        transform-origin: center;
+      }
+      #online-panel[data-screen="choose"] #online-detail { margin-top: 10px; font-size: clamp(11px, 3.2vw, 16px); }
+      [data-screen="choose"] .room-actions { margin: 3.5dvh auto 0; gap: 10px; }
+      [data-screen="choose"] .credit { position: static; justify-content: center; margin-top: 3dvh; }
+    }
+    @media (max-height: 650px), (max-width: 740px) {
+      #online-panel[data-screen="choose"] .mode-choice { padding: 12px 8%; gap: 8px; }
+      [data-screen="choose"] .mode-icon { width: 24px; height: 24px; }
+    }
+    @media (max-height: 540px) and (orientation: landscape) {
+      #online-panel[data-screen="choose"] { --inset: 5vw; }
+      [data-screen="choose"] .room-content { padding: 0; width: 50vw; }
+      [data-screen="choose"] .room-eyebrow { margin-bottom: 6px; }
+      #online-panel[data-screen="choose"] #online-detail { margin-top: 6px; font-size: 12px; }
+      [data-screen="choose"] .room-actions { margin-top: 18px; gap: 8px; }
+      [data-screen="choose"] .credit { display: none; }
+    }
     @media (pointer: coarse) {
-      body { padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); }
-      header { min-height: 56px; padding: 6px 8px; gap: 8px; }
-      h1 { font-size: 16px; }
-      #status { font-size: 12px; }
-      button { min-height: 44px; }
+      .utility { flex-basis: 56px; padding-inline-start: 12px; }
+      #online { min-height: 44px; }
+      #fullscreen { flex-basis: 44px; width: 44px; height: 44px; }
       canvas { touch-action: none; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
-      footer { display: none; }
     }
   </style>
+  <noscript><style>#status, #fullscreen, .interlude .loading-copy { display: none; }</style></noscript>
 </head>
 <body>
-  <header>
-    <h1>Hex Chess</h1>
-    <span id="status" role="status">Loading game…</span>
-    <button id="fullscreen" type="button">Fullscreen</button>
+  <header class="utility">
+    <h1 class="wordmark">KINGSLAYER</h1>
+    <span id="status" role="status" data-state="loading">Loading game…</span>
+    <span id="online-status" role="status" hidden></span>
+    <button id="online" data-testid="online" type="button" aria-haspopup="dialog" aria-controls="online-panel" aria-expanded="false" hidden>Online</button>
+    <button id="fullscreen" type="button" aria-label="Enter fullscreen" title="Enter fullscreen">
+      <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+        <path class="expand" d="M7 3H3v4m10-4h4v4M3 13v4h4m10-4v4h-4"/>
+        <path class="collapse" d="M3 7h4V3m10 4h-4V3M7 17v-4H3m14 0h-4v4"/>
+      </svg>
+    </button>
   </header>
-  <main id="stage" aria-label="Hex Chess game">
-    <canvas id="canvas" width="1280" height="900" tabindex="0" aria-label="Game board. Tap or click a piece, then a destination. Touch controls include Pause, CPU or side selection, and Menu. Keyboard: H rules, P pause, C difficulty."></canvas>
+  <main id="stage" aria-label="KINGSLAYER game" data-state="loading">
+    <canvas id="canvas" width="1280" height="900" tabindex="0" inert aria-label="Game board. Tap or click a piece, then a destination. Keyboard: H opens rules; P toggles pause."></canvas>
+    <section class="interlude" id="interlude">
+      <div class="interlude-copy">
+        <div class="loading-copy">
+          <h2 id="interlude-title">Opening the board</h2>
+          <p class="interlude-detail" id="interlude-detail">Setting out the pieces…</p>
+          <button id="retry" type="button" hidden>Reload game</button>
+        </div>
+        <noscript><p class="interlude-detail">Enable JavaScript to play KINGSLAYER.</p></noscript>
+      </div>
+    </section>
   </main>
-  <footer>Desktop browser · White: mouse · P: pause · H: rules · C: CPU level · Click the board to focus. Tab away to pause.</footer>
+  <dialog id="online-panel" data-testid="online-panel" aria-labelledby="online-title" aria-describedby="online-detail">
+    <div class="title-scene" aria-hidden="true"></div>
+    <div class="room-content">
+    <p class="room-eyebrow">
+      <svg viewBox="0 0 32 32" fill="currentColor" aria-hidden="true" focusable="false">
+        <path d="M1 7l10 8 5-12 5 12 10-8-5 15H6zm6 17h18v3H7z"/>
+      </svg>
+      <span id="online-eyebrow-label">Kingslayer / Online</span>
+    </p>
+    <h2 id="online-title" tabindex="-1">Play a friend</h2>
+    <p id="online-detail"></p>
+    <dl id="online-seats" class="room-seats" hidden>
+      <div><dt id="online-white">White</dt><dd id="online-white-state"></dd></div>
+      <div><dt id="online-black">Black</dt><dd id="online-black-state"></dd></div>
+    </dl>
+    <div id="online-link" class="room-invite" hidden>
+      <label for="online-invite">Invite link</label>
+      <div class="room-link">
+        <input id="online-invite" data-testid="online-invite" type="url" readonly spellcheck="false">
+        <button id="online-copy" type="button">Copy link</button>
+      </div>
+    </div>
+    <p id="online-feedback" role="status" hidden></p>
+    <div class="room-actions">
+      <button id="online-offline" data-testid="online-offline" class="mode-choice" type="button" aria-labelledby="offline-mode-label" aria-describedby="offline-mode-note" hidden>
+        <svg class="mode-icon" viewBox="0 0 28 28" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" aria-hidden="true"><path d="M9 22c1-5 6-6 6-12l-3 3-5 1-2 3-3-3 6-8 3-1V1l4 4c7 1 9 8 7 17zM7 22h17v4H7zM9 9l2-1"/></svg>
+        <span><span class="mode-label" id="offline-mode-label">Play offline</span><span class="mode-note" id="offline-mode-note">Vs CPU or local two-player</span></span>
+      </button>
+      <button id="online-create" data-testid="online-create" class="room-primary mode-choice" type="button" aria-labelledby="online-create-label" hidden>
+        <svg class="mode-icon" viewBox="0 0 28 28" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><circle cx="14" cy="14" r="11.5"/><ellipse cx="14" cy="14" rx="5" ry="11.5"/><path d="M3 11h22M3 17h22"/></svg>
+        <span><span class="mode-label" id="online-create-label">Create room</span><span class="mode-note" id="online-create-note" hidden>Invite a friend to a room</span></span>
+      </button>
+      <button id="online-join" data-testid="online-join" class="room-primary" type="button" hidden>Join as Black</button>
+      <button id="online-ready" data-testid="online-ready" class="room-primary" type="button" hidden>Ready</button>
+      <button id="online-pause" data-testid="online-pause" type="button" hidden>Request pause</button>
+      <button id="online-resume" data-testid="online-resume" class="room-primary" type="button" hidden>Resume</button>
+      <button id="online-rematch" data-testid="online-rematch" class="room-primary" type="button" hidden>Offer rematch</button>
+      <button id="online-retry" type="button" hidden>Retry connection</button>
+      <button id="online-resign" data-testid="online-resign" class="room-critical room-secondary" type="button" hidden>Resign</button>
+      <button id="online-leave" data-testid="online-leave" class="room-secondary" type="button" hidden>Leave room</button>
+      <button id="online-confirm" data-testid="online-confirm" class="room-critical" type="button" hidden>Confirm</button>
+      <button id="online-close" data-testid="online-close" class="room-secondary" type="button" hidden>Close</button>
+    </div>
+    <p id="online-board-status" role="status" hidden></p>
+    <button id="online-reload" type="button" hidden>Reload game</button>
+    <div class="credit">Built with <svg width="12" height="16" viewBox="0 0 12 16" aria-hidden="true"><path d="M6 0Q0 9 0 10a6 6 0 0 0 12 0Q12 9 6 0" fill="#ef233f"/></svg><b>Blood</b></div>
+    </div>
+  </dialog>
   <script src="host.js"></script>
-  <script src="chess3.js" async onerror="Module.setStatus('Could not load the game. Reload to retry.')"></script>
+  <script src="online.js"></script>
+  <script src="chess3.js" type="module" onerror="Module.fail('Could not load the game. Reload to retry.')"></script>
 </body>
 </html>

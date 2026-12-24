@@ -1,0 +1,287 @@
+namespace chess
+
+// Fixed records consumed by the Canvas 2D host. The game places every
+// primitive, including text, hit regions, route segments and atlas crops.
+@repr(C) @derive(Copy)
+pub struct Draw {
+    op: u32 = 0, color: u32 = 0
+    x: f32 = 0.0, y: f32 = 0.0, w: f32 = 0.0, h: f32 = 0.0, size: f32 = 0.0
+    count: u32 = 0, text: [u8; 144] = [0; 144]
+}
+
+@repr(C)
+pub struct Canvas { items: [Draw; 1536], count: u32 }
+
+@export("ui_canvas_size")
+pub fn canvas_size() -> u32 { std.mem.size_of<Canvas>().to_u32() }
+
+priv const CREAM: u32 = 0xfff3ec
+priv const SOFT: u32 = 0xc3cbd3
+priv const ACCENT: u32 = 0xe7cba2
+priv const STEEL: u32 = 0x92d4ff
+priv const SCARLET: u32 = 0xff485c
+priv const IVORY: u32 = 0xfff5dc
+priv const RED: u32 = 0xff6674
+priv const INK: u32 = 0x080b10
+priv const PANEL: u32 = 0x11151b
+priv const BUTTON_ART: u32 = 20
+priv const BORDER: u32 = 0x647386
+priv const BLOOD: u32 = 0xdc1f3a
+priv const BURGUNDY: u32 = 0x48232c
+priv const GLOW: u32 = 7
+priv const LEFT: u32 = 10
+priv const CENTER: u32 = 11
+priv const RIGHT: u32 = 12
+priv const TITLE: u32 = 13
+priv const HEADING: u32 = 14
+priv const END_TITLE: u32 = 15
+priv const CONTROL: u32 = 17
+priv const TIMER: u32 = 18
+
+priv fn add_draw(mut c: Canvas, d: Draw) {
+    if c.count.to_u64() >= c.items.len() { return }
+    c.items[c.count.to_u64()] = d
+    c.count += 1
+}
+
+priv fn label(mut c: Canvas, style: u32, x: f64, y: f64, size: f64, color: u32, max: f64, text: [u8]) {
+    let d = Draw { op: style, color, x: x.to_f32(), y: y.to_f32(), w: max.to_f32(), size: size.to_f32() }
+    let n = std.num.min(d.text.len(), text.len())
+    for i in 0..n { d.text[i] = text[i] }
+    d.count = n.to_u32()
+    add_draw(mut c, d)
+}
+
+priv fn rect(mut c: Canvas, x: f64, y: f64, w: f64, h: f64, radius: f64, color: u32) {
+    add_draw(mut c, Draw { op: 1, color, x: x.to_f32(), y: y.to_f32(), w: w.to_f32(), h: h.to_f32(), size: radius.to_f32() })
+}
+
+priv fn panel(mut c: Canvas, x: f64, y: f64, w: f64, h: f64) {
+    rect(mut c, x - 1.0, y - 1.0, w + 2.0, h + 2.0, 3.0, BORDER)
+    rect(mut c, x, y, w, h, 2.0, PANEL)
+    rect(mut c, x, y, w * 0.19, 3.0, 0.0, BLOOD)
+}
+
+priv fn shape(mut c: Canvas, op: u32, p: Point, radius: f64, width: f64, color: u32) {
+    add_draw(mut c, Draw { op, color, x: p.x.to_f32(), y: p.y.to_f32(), w: radius.to_f32(), size: width.to_f32() })
+}
+
+priv fn sprite(mut c: Canvas, p: Point, r: f64, piece: Piece) {
+    shape(mut c, 4, p, r * 1.54, 0.0, 6 - piece.kind + piece.side * 6)
+}
+
+priv fn line(mut c: Canvas, a: Point, b: Point, width: f64, color: u32, dashed: bool) {
+    let op: u32 = if dashed { 6 } else { 5 }
+    add_draw(mut c, Draw { op, color, x: a.x.to_f32(), y: a.y.to_f32(), w: b.x.to_f32(), h: b.y.to_f32(), size: width.to_f32() })
+}
+
+priv fn button(mut c: Canvas, mut t: Table, op: u32, x: f64, y: f64, w: f64, h: f64, text: str, primary: bool) {
+    let b = Button { x, y, w, h, action: op }
+    t.buttons[t.count] = b
+    t.count += 1
+    let danger = op == RESIGN && t.online == 0
+    // Keep the entire hit area, including the ragged edges of the paint.
+    let row: u32 = if primary { 1 } else if danger { 2 } else { 0 }
+    // Each atlas row has two short brushstrokes and one wide thumbprint.
+    let col: u32 = if w > 3.2 * h { 2 } else { (t.count % 2).to_u32() }
+    let art = Draw { op: BUTTON_ART, color: 3 * row + col, x: (x - 3.0).to_f32(), y: (y - 3.0).to_f32(),
+        w: (w + 6.0).to_f32(), h: (h + 6.0).to_f32(), size: 1.0 }
+    add_draw(mut c, art)
+    if t.hot == op && contains(b, t.mouse.x, t.mouse.y) && (t.hot_ms > 0 || t.reduced != 0) {
+        let progress = if t.reduced != 0 { 1.0 } else { t.hot_ms.to_f64() / 180.0 }
+        art.color += 9
+        art.size = (progress * (2.0 - progress)).to_f32()
+        add_draw(mut c, art)
+    }
+    let style = if t.layout.touch == 0 { CONTROL } else { CENTER }
+    label(mut c, style, x + w / 2.0, y + h / 2.0, 14.0, if danger { 0xffc7c9 } else { CREAM }, w - 10.0, text)
+}
+
+priv fn side_name(side: u32) -> str { if side == 0 { "White" } else { "Black" } }
+priv fn side_color(side: u32) -> u32 { if side == 0 { IVORY } else { STEEL } }
+priv fn name(kind: u32) -> str {
+    match kind { 1 => "Pawn", 2 => "Knight", 3 => "Bishop", 4 => "Rook", 5 => "Queen", _ => "King" }
+}
+priv fn level_name(level: u32) -> str {
+    if level == 0 { "Easy" } else if level == 1 { "Normal" } else { "Hard" }
+}
+priv fn digits(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+priv fn clock_text(g: Game) -> str {
+    let seconds = (std.num.max(START, g.now) - START) / 1000
+    "${digits(seconds / 60)}:${digits(seconds % 60)}"
+}
+priv fn seconds_text(ms: u64) -> str {
+    let tenths = (ms + 99) / 100
+    "${tenths / 10}.${tenths % 10}s"
+}
+priv fn remaining(u: Unit) -> u64 {
+    if !u.moving() { return 0 }
+    let first = point(u.route.tiles[0]).minus(u.pos).length()
+    let ms = (first + (u.route.count - 1).to_f64()) / u.speed * 1000.0
+    (ms + 0.5).to_u64()
+}
+priv fn next_landing(g: Game, side: u32) -> u64 {
+    let eta: u64 = 0
+    for i in 0..g.count {
+        let u = g.units[i]
+        if u.piece.side == side && u.moving() {
+            let ms = remaining(u)
+            if eta == 0 || ms < eta { eta = ms }
+        }
+    }
+    eta
+}
+priv fn event_text(ev: Event) -> str {
+    let h = ev.tile
+    let files = ["a","b","c","d","e","f","g","h","i","j","k"]
+    let tile = "${files[(h.q + 5).to_u64()]}${h.r + 6 + std.num.min(h.q, 0)}"
+    let who = side_name(ev.piece.side)
+    let what = name(ev.piece.kind)
+    match ev.action {
+        1 => "$who $what arrived at $tile",
+        2 => "$who $what captured at $tile",
+        3 => "$who $what intercepted near $tile",
+        4 => "${name(ev.winner)} beat $who $what near $tile",
+        _ => "$who promoted to $what at $tile",
+    }
+}
+
+priv fn board_surface(mut c: Canvas, t: Table, g: Game) {
+    let finished = g.outcome != 0
+    let colors: [u32; 3] = [BURGUNDY, 0x291c23, 0x682d37]
+    let r = t.layout.radius
+    // Paint the outer halo first so its light never washes out the pieces.
+    for pass in 0..4 {
+        for i in 0..121 {
+            let h = cell(i)
+            if !h.on_board() { continue }
+            let p = screen(t, point(h))
+            if pass < 2 {
+                if h.distance(Hex {}) != 5 { continue }
+                if pass == 0 { shape(mut c, GLOW, p, r * 2.15, 0.38, BLOOD) }
+                else { shape(mut c, 2, p, r + 1.9, 0.0, SCARLET) }
+            } else if pass == 2 {
+                shape(mut c, 2, p, r + 0.7, 0.0, 0x230f18)
+            } else {
+                let color = colors[((h.q - h.r + 12) % 3).to_u64()]
+                color -= (tile_shadow(t, g, h) * 13.0).to_u32() * 0x020101
+                if !finished && t.layout.touch == 0 && !frozen(t) && t.hover == h { color = 0x933444 }
+                shape(mut c, 2, p, r - 0.65, 0.0, color)
+            }
+        }
+    }
+}
+
+priv fn target_marker(mut c: Canvas, p: Point, r: f64, color: u32, capture: bool, ready: bool) {
+    let size = if capture { r * 0.71 } else { (r * 0.19).max(4.0) }
+    let width = if capture || !ready { 2.5 } else { 0.0 }
+    shape(mut c, 3, p, size, width + 2.5, INK)
+    shape(mut c, 3, p, size, width, color)
+}
+
+priv fn marks(mut c: Canvas, t: Table, g: Game, board: Board, index: u64) {
+    let u = g.units[index]
+    let side = u.piece.side
+    let list = targets(g, index)
+    let r = t.layout.radius
+    let color = side_color(side)
+    let ready = !frozen(t) && g.now >= START && (u.moving() || power(u.piece.kind) <= free_power(g, side))
+    for j in 0..list.count {
+        let order = list.orders[j]
+        if order.promotion != 0 && order.promotion != t.presets[side.to_u64()] { continue }
+        let p = screen(t, point(order.to))
+        let capture = board.at(order.to).kind != 0
+        target_marker(mut c, p, r, color, capture, ready)
+        let cursor = if side == 1 && t.local != 0 { t.cursor } else { t.hover }
+        if ready && t.layout.touch == 0 && order.to == cursor {
+            let action = plan(g, index, order, u.moving())
+            let prev = screen(t, point(order.origin))
+            for k in 0..action.route.count {
+                let next = screen(t, point(action.route.tiles[k]))
+                line(mut c, prev, next, 5.0, INK, true)
+                line(mut c, prev, next, 2.8, CREAM, true)
+                prev = next
+            }
+            let y = p.y - r * 1.05
+            rect(mut c, p.x - 20.0, y - 10.0, 40.0, 20.0, 2.0, CREAM)
+            label(mut c, CENTER, p.x, y, 14.0, INK, 38.0, seconds_text(action.duration))
+        }
+    }
+    for j in 0..u.queued.to_u64() {
+        let order = u.queue[j]
+        line(mut c, screen(t, point(order.origin)), screen(t, point(order.to)), 2.5, CREAM, true)
+    }
+}
+
+priv fn draw_orders(mut c: Canvas, t: Table, g: Game) {
+    if t.local == 1 && t.layout.touch == 0 {
+        shape(mut c, 2, screen(t, point(t.cursor)), t.layout.radius * 0.92, 3.0, STEEL)
+    }
+    let board = idle(g)
+    for i in 0..g.count {
+        let u = g.units[i]
+        if u.piece.kind == 0 { continue }
+        let side = u.piece.side.to_u64()
+        if u.moving() {
+            let prev = screen(t, visible_position(t, u))
+            let tint = side_color(u.piece.side)
+            for j in 0..u.route.count {
+                let p = screen(t, point(u.route.tiles[j]))
+                line(mut c, prev, p, 5.0, INK, false)
+                line(mut c, prev, p, 2.5, tint, false)
+                prev = p
+            }
+            shape(mut c, 3, prev, 5.0, 2.0, tint)
+        }
+        if t.selected[side] == u.id { marks(mut c, t, g, board, i) }
+    }
+}
+
+priv fn draw_board(mut c: Canvas, t: Table, g: Game, threats: [bool; 2]) {
+    atmosphere(mut c, t)
+    board_surface(mut c, t, g)
+    if t.reduced == 0 {
+        blood_trails(mut c, t)
+        stains(mut c, t, g)
+    }
+    if g.outcome == 0 { draw_orders(mut c, t, g) }
+    let r = t.layout.radius
+    for pass in 0..2 {
+        for i in 0..g.count {
+            let u = g.units[i]
+            if u.piece.kind == 0 || u.moving() != (pass == 1) { continue }
+            let s = u.piece.side.to_u64()
+            let p = screen(t, visible_position(t, u))
+            let selected = g.outcome == 0 && t.selected[s] == u.id
+            let tint = side_color(u.piece.side)
+            let size = r
+            if selected || (g.outcome == 0 && u.moving()) {
+                shape(mut c, GLOW, Point { x: p.x, y: p.y + r * 0.33 }, r * 0.82, 0.88, 0x070104)
+                if selected { selection(mut c, p, r, tint) }
+                if t.reduced == 0 && u.moving() && u.piece.kind == KNIGHT {
+                    let d = point(u.route.goal()).minus(point(u.anchor)).length()
+                    let f = (p.minus(screen(t, point(u.anchor))).length() / (r * ROOT3 * d)).min(1.0)
+                    size *= 1.0 + f * (1.0 - f) * 0.55
+                }
+            }
+            sprite(mut c, p, size, u.piece)
+            if g.outcome == 0 && u.piece.kind == KING && threats[s] {
+                shape(mut c, 2, p, r * 0.93, 3.0, RED)
+                label(mut c, HEADING, p.x + 0.64 * r, p.y, r * 0.7, RED, r, "!")
+            }
+            if selected {
+                for j in 0..u.queued.to_u64() {
+                    let dest = screen(t, point(u.queue[j].to))
+                    let b = Point { x: dest.x - 0.46 * r, y: dest.y + 0.54 * r }
+                    let size = (r * 0.26).max(6.5)
+                    shape(mut c, 3, b, size, 0.0, INK)
+                    label(mut c, CENTER, b.x, b.y, size * 1.45, CREAM, size * 1.7, "${j + 1}")
+                }
+            }
+        }
+    }
+    if g.outcome != 0 {
+        let depth = if t.reduced != 0 { 1.0 } else { t.finish_ms.to_f64() / 800.0 }
+        veil(mut c, 0.0, 0.0, t.layout.w, t.layout.h, 0x090105, 0.51 * depth * (2.0 - depth))
+    }
+}

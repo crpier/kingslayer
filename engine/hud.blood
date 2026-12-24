@@ -1,0 +1,286 @@
+namespace chess
+
+priv fn role(t: Table, side: u32) -> str {
+    if t.online != 0 { return if t.side == side { "You" } else { "Friend" } }
+    if t.local != 0 { return if side == 0 { "Mouse" } else { "Keyboard" } }
+    if side == 0 { "You" } else { "CPU: ${level_name(t.level)}" }
+}
+
+priv fn status(t: Table, g: Game) -> str {
+    if g.outcome != 0 { return "Game over" }
+    if t.paused != 0 || t.dialog != 0 { return "Paused" }
+    if t.focused == 0 && t.online == 0 { return "Paused: focus lost" }
+    if g.now < START { return "Get ready" }
+    "Live / ${clock_text(g)}"
+}
+
+priv fn notice(t: Table, g: Game) -> str {
+    if g.now < t.error_until && t.error != 0 {
+        return match t.error {
+            2 => "Wait for the start.",
+            3 => "Queue full. Remove a step first.",
+            4 => "${side_name(t.focus_side)}: Not enough power. Nothing queued.",
+            8 => "Queued move blocked. Plan cleared.",
+            9 => "${side_name(t.focus_side)} promotion preset: ${name(t.presets[t.focus_side.to_u64()])}",
+            _ => "Choose a marked destination.",
+        }
+    }
+    if t.events > 0 && g.now < t.recent[0].at + 2300 {
+        for i in 0..t.events {
+            if t.recent[i].action != ARRIVAL && t.recent[i].at + 1600 > g.now { return event_text(t.recent[i]) }
+        }
+        return event_text(t.recent[0])
+    }
+    ""
+}
+
+priv fn readiness(g: Game, i: u64) -> str {
+    let u = g.units[i]
+    if u.moving() { return "Committed" }
+    if targets(g, i).count == 0 { return "Blocked" }
+    if g.now < START || power(u.piece.kind) > free_power(g, u.piece.side) { return "Waiting" }
+    "Ready"
+}
+
+priv fn desktop(mut c: Canvas, mut t: Table, g: Game, threats: [bool; 2]) {
+    let w = t.layout.w
+    let h = t.layout.h
+    for j in 0..2 {
+        let side = j.to_u32()
+        let top = side != t.flipped
+        let y = if top { 42.0 } else { h - 42.0 }
+        let x = if top { 58.0 } else { w - 58.0 }
+        let dir = if top { 1.0 } else { -1.0 }
+        let style = if top { LEFT } else { RIGHT }
+        let free = free_power(g, side)
+        sprite(mut c, Point { x: x - dir * 22.0, y }, 27.0, Piece { side, kind: KING })
+        label(mut c, if top { TITLE } else { END_TITLE }, x, y, 21.0, CREAM, 64.0, side_name(side))
+        label(mut c, style, x + dir * 74.0, y, 14.0, SOFT, 100.0, role(t, side))
+        let lost = g.losses[j]
+        if g.outcome != 0 {
+            label(mut c, style, x, y + dir * 30.0, 15.0, SOFT, 160.0, "Pieces lost: $lost")
+            continue
+        }
+        if side == 1 && t.local == 0 && t.online == 0 {
+            t.buttons[t.count] = Button { x: if top { 120.0 } else { w - 235.0 }, y: y - 18.0, w: 115.0, h: 36.0, action: QUICK }
+            t.count += 1
+        }
+        let px = if top { 58.0 } else { w - 202.0 }
+        let py = y + dir * 30.0
+        label(mut c, LEFT, px, py, 16.0, CREAM, 90.0, "Power $free/6")
+        for k in 0..6 {
+            let bx = px + 93.0 + k.to_f64() * 9.0
+            rect(mut c, bx, py - 6.0, 6.0, 12.0, 0.0,
+                if k < free.to_u64() { side_color(side) } else { 0x41444c })
+        }
+        let selected = find(g, t.selected[j])
+        if selected < g.count && !g.units[selected].moving() {
+            let cost = power(g.units[selected].piece.kind)
+            let tint = if cost > free { RED } else { side_color(side) }
+            label(mut c, style, x + dir * 160.0, py, 14.0, tint, 66.0, "Cost $cost")
+        }
+        label(mut c, style, x, y + dir * 52.0, 13.0, if threats[j] { RED } else { SOFT }, 190.0,
+            if threats[j] { "King threatened  ·  Lost $lost" } else { "Lost $lost" })
+        let eta = next_landing(g, side)
+        if eta > 0 {
+            label(mut c, style, x, y + dir * 74.0, 15.0, ACCENT, 160.0, "Next landing ${seconds_text(eta)}")
+        }
+    }
+    let pause = if g.outcome != 0 { if t.online != 0 { "Rematch" } else { "Replay" } }
+        else if t.paused != 0 { "Resume" } else { "Pause" }
+    button(mut c, mut t, PAUSE, w - 185.0, 23.0, 82.0, 38.0, pause, false)
+    button(mut c, mut t, MENU, w - 95.0, 23.0, 70.0, 38.0, "Menu", false)
+    label(mut c, TIMER, w - 29.0, 79.0, 15.0, SOFT, 60.0, clock_text(g))
+    if g.outcome != 0 {
+        label(mut c, TITLE, 28.0, h - 74.0, 19.0, CREAM, 220.0, "Match complete")
+        label(mut c, LEFT, 28.0, h - 50.0, 15.0, SOFT, 220.0, "Duration: ${clock_text(g)}")
+        return
+    }
+    if t.paused != 0 && t.dialog == 0 {
+        // Keep the entire position readable, even at minimum window size.
+        rect(mut c, w - 158.0, 95.0, 133.0, 36.0, 2.0, ACCENT)
+        for k in 0..2 {
+            rect(mut c, w - 139.0 + k.to_f64() * 8.0, 105.0, 5.0, 16.0, 0.0, INK)
+        }
+        label(mut c, CONTROL, w - 78.0, 113.0, 19.0, INK, 84.0, "PAUSED")
+    } else if frozen(t) && (t.online == 0 || t.paused != 0) {
+        label(mut c, RIGHT, w - 29.0, 101.0, 14.0, ACCENT, 165.0, status(t, g))
+    }
+    let i = find(g, t.selected[t.focus_side.to_u64()])
+    if t.focused == 0 && t.online == 0 && t.paused == 0 {
+        label(mut c, LEFT, 28.0, h - 99.0, 15.0, CREAM, 222.0, "Click the board to refocus.")
+    } else if i < g.count {
+        let u = g.units[i]
+        label(mut c, TITLE, 28.0, h - 99.0, 18.0, CREAM, 220.0,
+            "${side_name(u.piece.side)} ${name(u.piece.kind)} (${readiness(g, i)})")
+        let detail = if u.moving() { "${seconds_text(remaining(u))}  ·  ${u.queued}/2 queued" }
+            else { "Power ${power(u.piece.kind)}" }
+        label(mut c, LEFT, 28.0, h - 77.0, 14.0, SOFT, 218.0, detail)
+        if t.error == ILLEGAL && g.now < t.error_until {
+            label(mut c, LEFT, 28.0, h - 55.0, 14.0, ACCENT, 218.0, "${side_name(t.focus_side)}: Unmarked hex.")
+        } else if t.error == FULL && g.now < t.error_until {
+            label(mut c, LEFT, 28.0, h - 55.0, 14.0, ACCENT, 218.0, "${side_name(t.focus_side)}: Not enough power.")
+        } else if u.moving() && u.queued < 2 && g.outcome == 0 {
+            label(mut c, LEFT, 28.0, h - 56.0, 13.0, SOFT, 218.0, "Choose a mark to queue.")
+        } else if !u.moving() && targets(g, i).count == 0 {
+            label(mut c, LEFT, 28.0, h - 56.0, 14.0, SOFT, 218.0, "No legal moves. Try another piece.")
+        }
+    } else {
+        label(mut c, LEFT, 28.0, h - 74.0, 15.0, CREAM, 220.0, "Capture the enemy king.")
+        label(mut c, LEFT, 28.0, h - 52.0, 14.0, SOFT, 220.0, "Select a piece, then a mark.")
+    }
+    let message = if i < g.count && t.error == FULL && g.now < t.error_until { "Nothing queued." } else { notice(t, g) }
+    label(mut c, LEFT, 28.0, h - 38.0, 14.0, ACCENT, 223.0, message)
+}
+
+priv fn hint(kind: u32) -> str {
+    match kind {
+        1 => "Step to one of three forward tiles.",
+        2 => "Jump exactly two tiles away.",
+        3 => "Walk one or two steps. You may turn.",
+        4 => "Slide along a straight row.",
+        5 => "Slide or take a short bishop walk.",
+        _ => "Step to any touching tile.",
+    }
+}
+
+priv fn mobile(mut c: Canvas, mut t: Table, g: Game, threats: [bool; 2]) {
+    let w = t.layout.w
+    let h = t.layout.h
+    let wide = t.layout.wide != 0
+    let width = if wide { 224.0 } else { (w - 24.0).min(560.0) }
+    let x = if wide { w - 240.0 } else { (w - width) / 2.0 }
+    let y = if wide { 24.0 } else { 15.0 }
+    let who = side_name(t.side)
+    let i = find(g, t.selected[t.side.to_u64()])
+    let free = free_power(g, t.side)
+    label(mut c, TITLE, x, y, 19.0, CREAM, width - 68.0, status(t, g))
+    label(mut c, RIGHT, x + width, y, 12.0, SOFT, 64.0, "You: $who")
+    let objective_y = if wide { 47.0 } else { 32.0 }
+    let finished = g.outcome != 0
+    label(mut c, LEFT, x, objective_y, if finished { 14.0 } else { 12.0 }, if finished { CREAM } else { SOFT }, width - 95.0,
+        if finished { "Duration: ${clock_text(g)}" } else { "Capture the enemy king" })
+    if !finished && i < g.count {
+        label(mut c, RIGHT, x + width, objective_y, 12.0, ACCENT, 90.0, "Cost: ${power(g.units[i].piece.kind)} power")
+    }
+    for j in 0..2 {
+        let side = j.to_u32()
+        let col = if wide { width } else { (width - 6.0) / 2.0 }
+        let px = if wide { x } else { x + j.to_f64() * (col + 6.0) }
+        let py = if wide { 69.0 + j.to_f64() * 19.0 } else { 51.0 }
+        sprite(mut c, Point { x: px + 8.0, y: py }, 12.0, Piece { side, kind: KING })
+        let info = if finished { "${side_name(side)} lost: ${g.losses[j]}" }
+            else if threats[j] { "${side_name(side)}: King in danger!" }
+            else { "${side_name(side)}: ${free_power(g, side)}/6 free power" }
+        label(mut c, LEFT, px + 21.0, py, 13.0, if !finished && threats[j] { RED } else { CREAM }, col - 21.0, info)
+    }
+    let bottom = t.layout.cy + t.layout.radius * 5.5 * ROOT3
+    let expanded = if wide { h >= 365.0 } else { bottom < h - 141.0 }
+    let top = h - (if expanded { 126.0 } else { 93.0 })
+    let heading = "Tap a $who piece"
+    let detail = if g.now < START { "Preview moves until the start." } else { "Then tap a marked tile to move." }
+    let extra = notice(t, g)
+    let offset: f64 = 0.0
+    if finished {
+        heading = "Match complete"
+        detail = if t.online != 0 { "Both players must accept a rematch." } else { "Replay starts a fresh match." }
+        extra = ""
+    }
+    else if t.paused != 0 {
+        heading = "$who orders on hold"
+        detail = if extra.len() > 0 { extra.clone() } else { "Resume to play." }
+        let eta = next_landing(g, t.side)
+        extra = if eta > 0 { "Next landing: $who ${seconds_text(eta)}" } else { "" }
+    } else if i < g.count {
+        let u = g.units[i]
+        let kind = name(u.piece.kind)
+        offset = 22.0
+        sprite(mut c, Point { x: x + 8.0, y: top }, 14.0, u.piece)
+        if u.moving() {
+            heading = "$who $kind: ${seconds_text(remaining(u))} · ${u.queued}/2 queued"
+            detail = "Tap a mark to queue or a number to trim."
+        } else if targets(g, i).count == 0 {
+            heading = "$who $kind: no legal moves"
+            detail = "Tap another piece."
+        } else {
+            heading = if power(u.piece.kind) > free { "$who $kind: waiting for power" } else { "$who $kind: choose a tile" }
+            if g.now >= START { detail = "Tap a dot to move or a ring to capture." }
+            if extra.len() == 0 { extra = hint(u.piece.kind) }
+        }
+    }
+    label(mut c, TITLE, x + offset, top, if t.paused != 0 { 18.0 } else { 17.0 }, CREAM, width - offset, heading)
+    label(mut c, LEFT, x, top + (if expanded { 19.0 } else { 16.0 }), 13.0, SOFT, width, detail)
+    label(mut c, LEFT, x, top + (if expanded { 35.0 } else { 30.0 }), 12.0, ACCENT, width, extra)
+    let px = if wide { w - 248.0 } else { 8.0 }
+    let bw = ((if wide { 232.0 } else { w - 16.0 }) - 12.0) / 3.0
+    let quick = if t.online != 0 { "Room" } else if t.local != 0 { "Touch: $who" } else { "CPU: ${level_name(t.level)}" }
+    let pause = if g.outcome != 0 { if t.online != 0 { "Rematch" } else { "Replay" } }
+        else if t.paused != 0 { "Resume" } else { "Pause" }
+    button(mut c, mut t, PAUSE, px, h - 54.0, bw, 44.0, pause, g.outcome != 0)
+    if finished && t.online == 0 {
+        button(mut c, mut t, FLIP, px + bw + 6.0, h - 54.0, bw, 44.0, "Flip", false)
+    } else {
+        button(mut c, mut t, QUICK, px + bw + 6.0, h - 54.0, bw, 44.0, quick, false)
+    }
+    button(mut c, mut t, MENU, px + 2.0 * (bw + 6.0), h - 54.0, bw, 44.0, "Menu", false)
+}
+
+priv fn result_panel(mut c: Canvas, center: f64, y: f64, width: f64, progress: f64) {
+    let left = center - width / 2.0
+    let bottom = y + 54.0
+    shape(mut c, GLOW, Point { x: center, y }, width * 0.83, 0.91, 0x050103)
+    rect(mut c, left, y - 54.0, width, 108.0, 0.0, 0x0e080c)
+    rect(mut c, left, y - 54.0, width, 1.0, 0.0, 0x64313c)
+    rect(mut c, left, bottom - 2.0, width, 2.0, 0.0, GARNET)
+    // Thin rivulets creep down from the edge at different rates.
+    let offsets = [0.07f64, 0.092, 0.11, 0.185, 0.36, 0.73, 0.76, 0.81, 0.826, 0.95]
+    let lengths = [7.0f64, 23.0, 11.0, 4.0, 9.0, 6.0, 14.0, 34.0, 9.0, 5.0]
+    for i in 0..offsets.len() {
+        let x = left + offsets[i] * width
+        let f = (progress * 1.5 - phase(i * 7, 13) * 0.5).clamp(0.0, 1.0)
+        let tip = Point { x, y: bottom + lengths[i] * f * f }
+        let size = 1.1 + lengths[i] * 0.047
+        taper(mut c, Point { x, y: bottom - 1.0 }, tip, size * 2.4, GARNET)
+        shape(mut c, 3, tip, size * f, 0.0, GARNET)
+    }
+    divider(mut c, center - width * 0.39, y - 40.0, width * 0.78)
+}
+
+priv fn banner(mut c: Canvas, t: Table, g: Game) {
+    let l = t.layout
+    if g.outcome != 0 {
+        let width = if l.touch != 0 { (l.w - 32.0).min(320.0) } else { 416.0 }
+        let center = l.w / 2.0
+        let fade = if t.reduced == 0 { 1.0 - t.finish_ms.to_f64() / 800.0 } else { 0.0 }
+        let y = l.h / 2.0 - 14.0 * fade * fade
+        let side = (g.outcome - 1) % 2
+        let result = if g.outcome >= 5 { "Draw" } else { "${side_name(side)} wins" }
+        let cause = match g.outcome {
+            1 | 2 => "${side_name(1 - side)} king captured.",
+            3 | 4 => if t.forfeit != 0 { "${side_name(1 - side)} disconnected." } else { "${side_name(1 - side)} resigned." },
+            5 => "Both kings captured simultaneously.",
+            _ => "Three minutes without progress.",
+        }
+        result_panel(mut c, center, y, width, 1.0 - fade)
+        label(mut c, HEADING, center, y - 14.0, 33.0, 0xe9dbcf, width - 16.0, result)
+        label(mut c, CENTER, center, y + (if l.touch != 0 { 22.0 } else { 28.0 }), 14.0, 0xc6b7b9, width - 16.0, cause)
+        if fade > 0.0 { veil(mut c, center - width / 2.0, y - 53.0, width, 105.0, 0x0e080c, fade * fade) }
+    } else if g.now < START {
+        let radius = (l.radius * 2.55).clamp(34.0, 180.0)
+        shape(mut c, GLOW, Point { x: l.cx, y: l.cy }, radius * 1.9, 0.83, 0x0b0106)
+        shape(mut c, 3, Point { x: l.cx, y: l.cy }, radius, 0.0, 0x0e080c)
+        shape(mut c, 3, Point { x: l.cx, y: l.cy }, radius - 4.0, 1.5, 0x983044)
+        if t.reduced == 0 {
+            dial(mut c, Point { x: l.cx, y: l.cy }, radius - 4.0, ((g.now % 1000 + t.predicted).to_f64() / 1000.0).min(1.0))
+        }
+        label(mut c, HEADING, l.cx, l.cy, radius * 1.45, CREAM, radius, "${3 - g.now / 1000}")
+        if l.touch == 0 {
+            let size = (l.radius * 0.56).clamp(17.0, 25.0)
+            let y = l.cy - radius - size / 2.0 - 7.0
+            rect(mut c, l.cx - 86.0, y - 19.0, 172.0, 38.0, 9.0, INK)
+            label(mut c, HEADING, l.cx, y, size, CREAM, 144.0, "Get ready")
+            rect(mut c, l.cx - 128.0, l.cy + radius + 1.0, 256.0, 33.0, 9.0, INK)
+            label(mut c, CENTER, l.cx, l.cy + radius + 17.0, 15.0, CREAM, 230.0, "Moves locked until start")
+        }
+    }
+}

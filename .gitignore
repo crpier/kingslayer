@@ -4,3 +4,7 @@
 /.playwright-mcp
 /node_modules
 /.wrangler
+/server/.wrangler
+/server/target
+/server/engine/target
+/engine/.blood

@@ -1,0 +1,25 @@
+{
+  "$schema": "../node_modules/wrangler/config-schema.json",
+  "name": "kingslayer",
+  "main": "src/kingslayer.js",
+  "compatibility_date": "2026-10-25",
+  "workers_dev": false,
+  "preview_urls": false,
+  "routes": [
+    { "pattern": "kingslayer.crispier.me", "custom_domain": true }
+  ],
+  "assets": {
+    "binding": "ASSETS",
+    "directory": "../target/web",
+    "not_found_handling": "404-page",
+    "run_worker_first": true
+  },
+  "durable_objects": {
+    "bindings": [{ "name": "ROOMS", "class_name": "OnlineRoom" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["OnlineRoom"] }],
+  "ratelimits": [
+    { "name": "CREATE_LIMIT", "namespace_id": "1101", "simple": { "limit": 12, "period": 60 } },
+    { "name": "CONNECT_LIMIT", "namespace_id": "1102", "simple": { "limit": 30, "period": 10 } }
+  ]
+}

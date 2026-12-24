@@ -1,0 +1,17 @@
+{
+  "$schema": "../node_modules/wrangler/config-schema.json",
+  "name": "chess3-online",
+  "main": "src/index.js",
+  "compatibility_date": "2026-10-25",
+  // The Pages service binding is the only production entry point.
+  "workers_dev": false,
+  "preview_urls": false,
+  "durable_objects": {
+    "bindings": [{ "name": "ROOMS", "class_name": "OnlineRoom" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["OnlineRoom"] }],
+  "ratelimits": [
+    { "name": "CREATE_LIMIT", "namespace_id": "1001", "simple": { "limit": 12, "period": 60 } },
+    { "name": "CONNECT_LIMIT", "namespace_id": "1002", "simple": { "limit": 30, "period": 10 } }
+  ]
+}

@@ -1,4 +1,4 @@
-//! Frame scheduling only: the native and browser builds run the same game frame.
+//! Platform frame scheduling and the browser's host bridges.
 use anyhow::Result;
 
 /// Layout and picking stay in CSS pixels; only the framebuffer uses device pixels.
@@ -30,7 +30,8 @@ pub fn run_frames(mut frame: impl FnMut() -> Result<bool> + 'static) -> Result<(
 #[cfg(target_os = "emscripten")]
 mod browser {
     use super::*;
-    use std::ffi::{c_char, c_void};
+    use raylib::prelude::Vector2;
+    use std::ffi::{CStr, CString, c_char, c_void};
 
     unsafe extern "C" {
         fn emscripten_set_main_loop_arg(
@@ -42,6 +43,7 @@ mod browser {
         fn emscripten_cancel_main_loop();
         fn emscripten_run_script_int(script: *const c_char) -> i32;
         fn emscripten_run_script(script: *const c_char);
+        fn emscripten_run_script_string(script: *const c_char) -> *const c_char;
         fn emscripten_get_device_pixel_ratio() -> f64;
     }
 
@@ -66,16 +68,20 @@ mod browser {
         unsafe { emscripten_run_script(c"Module.syncCanvasCssSize()".as_ptr()) };
     }
 
-    pub fn take_touch_tap() -> Option<(f32, f32)> {
-        unsafe {
-            if emscripten_run_script_int(c"Module.touchTaps.length ? (Module.lastTouchTap = Module.touchTaps.shift(), 1) : 0".as_ptr()) == 0 {
-                return None;
-            }
-            Some((
-                emscripten_run_script_int(c"Math.round(Module.lastTouchTap.x)".as_ptr()) as f32,
-                emscripten_run_script_int(c"Math.round(Module.lastTouchTap.y)".as_ptr()) as f32,
-            ))
+    pub fn take_touch_tap() -> Option<(Vector2, Vector2)> {
+        let mut coords = [0_f32; 4];
+        // Write the endpoints directly to Wasm memory, retaining fractional CSS pixels.
+        let index = coords.as_mut_ptr() as usize / size_of::<f32>();
+        let script = format!("Module.takeTouchTap(HEAPF32, {index})\0");
+        if unsafe { emscripten_run_script_int(script.as_ptr().cast()) } == 0 {
+            return None;
         }
+        let [px, py, rx, ry] = coords;
+        Some((Vector2::new(px, py), Vector2::new(rx, ry)))
+    }
+
+    pub fn cancel_touch_gesture() {
+        unsafe { emscripten_run_script(c"Module.cancelTouchGesture()".as_ptr()) };
     }
 
     pub fn take_clock_reset() -> bool {
@@ -93,6 +99,40 @@ mod browser {
                     .as_ptr(),
             ) != 0
         }
+    }
+
+    pub fn take_online() -> Option<String> {
+        unsafe {
+            let ptr =
+                emscripten_run_script_string(c"globalThis.ChessOnline?.take() ?? ''".as_ptr());
+            if ptr.is_null() {
+                return None;
+            }
+            // Emscripten owns the buffer and may reuse it on the next call.
+            let text = CStr::from_ptr(ptr).to_str().ok()?;
+            (!text.is_empty()).then(|| text.to_owned())
+        }
+    }
+
+    pub fn send_online(order: &crate::online::Order) -> Option<u64> {
+        // Serialize a closed, typed command (enums, coordinates and indices),
+        // never splice server content or user-supplied script into the bridge.
+        let command = serde_json::to_string(order).ok()?;
+        let script = CString::new(format!("globalThis.ChessOnline?.send({command}) ?? 0")).ok()?;
+        let seq = unsafe { emscripten_run_script_int(script.as_ptr()) };
+        (seq > 0).then_some(seq as u64)
+    }
+
+    pub fn online_control(action: &str) {
+        let script = match action {
+            "menu" => c"globalThis.ChessOnline?.control('menu')",
+            "pause" => c"globalThis.ChessOnline?.control('pause')",
+            "rematch" => c"globalThis.ChessOnline?.control('rematch')",
+            "resign" => c"globalThis.ChessOnline?.control('resign')",
+            "leave" => c"globalThis.ChessOnline?.control('leave')",
+            _ => return,
+        };
+        unsafe { emscripten_run_script(script.as_ptr()) };
     }
 
     pub fn run_frames<F: FnMut() -> Result<bool> + 'static>(frame: F) -> Result<()> {
@@ -129,7 +169,8 @@ mod browser {
 
 #[cfg(target_os = "emscripten")]
 pub use browser::{
-    focused, run_frames, sync_canvas_css_size, take_clock_reset, take_touch_tap, viewport,
+    cancel_touch_gesture, focused, online_control, run_frames, send_online, sync_canvas_css_size,
+    take_clock_reset, take_online, take_touch_tap, viewport,
 };
 
 #[cfg(test)]

@@ -2,5 +2,6 @@
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "chess3",
   "pages_build_output_dir": "target/web",
-  "compatibility_date": "2026-10-25"
+  "compatibility_date": "2026-10-25",
+  "services": [{ "binding": "ONLINE", "service": "chess3-online" }]
 }
