@@ -70,11 +70,11 @@ priv fn tile_shadow(t: Table, g: Game, h: Hex) -> f64 {
         let fade = ((3250.0 - now.to_f64()) / 500.0).min(1.0)
         amount = (0.25 + 0.25 * wave(f)) * fade
     }
-    for j in 0..t.events {
-        let ev = t.recent[j]
-        if ev.action == ARRIVAL || ev.action == PROMOTION || now < ev.at || now - ev.at >= 1500 { continue }
+    for j in 0..t.hits {
+        let hit = t.impacts[j]
+        let ev = hit.event
         let d = h.distance(ev.tile).to_f64()
-        let age = (now - ev.at).to_f64() - d * 135.0
+        let age = elapsed_hit(t, hit) - d * 135.0
         let depth = (age / 190.0).min((1050.0 - age) / 860.0).clamp(0.0, 1.0)
         amount = amount.max(depth * (1.0 - 0.3 * d))
     }
@@ -109,6 +109,7 @@ priv fn selection(mut c: Canvas, p: Point, r: f64, tint: u32) {
 @repr(C) @derive(Copy)
 pub struct Cut {
     id: u64 = 99
+    piece: Piece = Piece {}
     origin: Hex = Hex {}
     end: Point = Point {}
     at: u64 = 0
@@ -130,7 +131,7 @@ priv fn trace(mut t: Table, g: Game) {
             if cut.id == NONE { slot = j }
         }
         if slot < t.cuts.len() {
-            t.cuts[slot] = Cut { id: u.id, origin: u.anchor, end: visible_position(t, u), at: now }
+            t.cuts[slot] = Cut { id: u.id, piece: u.piece, origin: u.anchor, end: visible_position(t, u), at: now }
         }
     }
 }
@@ -167,22 +168,30 @@ priv fn blood_trails(mut c: Canvas, t: Table) {
 }
 
 priv fn stains(mut c: Canvas, t: Table, g: Game) {
-    let now = g.now + t.predicted + t.finish_ms
+    let now = if t.stop_ms > 0 { t.impacts[0].event.at } else { g.now + t.predicted + t.finish_ms }
     let r = t.layout.radius
     for i in 0..t.events {
         let ev = t.recent[i]
         if now < ev.at || now - ev.at >= 1500 { continue }
         let age = (now - ev.at).to_f64()
         let p = screen(t, point(ev.tile))
-        if ev.action == ARRIVAL || ev.action == PROMOTION {
-            if age < 370.0 { shape(mut c, GLOW, p, r * 1.1, 0.78 * (1.0 - age / 370.0), CLOT) }
-            continue
+        if (ev.action == ARRIVAL || ev.action == PROMOTION) && age < 370.0 {
+            shape(mut c, GLOW, p, r * 1.1, 0.78 * (1.0 - age / 370.0), CLOT)
         }
+    }
+    for i in 0..t.hits {
+        let hit = t.impacts[i]
+        let ev = hit.event
+        let age = elapsed_hit(t, hit)
+        let p = screen(t, hit.pos)
         let growth = (age / 420.0).min(1.0)
         let spread = growth * (2.0 - growth)
         let fade = ((1500.0 - age) / 920.0).min(1.0)
         let seed = ev.piece.side.to_f64() * 0.42 + phase(ev.at, 131)
         shape(mut c, GLOW, p, r * 1.85, fade, CLOT)
+        // Reserve draw records for units, orders and controls during a
+        // pile-up. Older stains keep just their shadow.
+        if i >= 4 { continue }
         // Overlapping pools with a one-sided smear. The smaller drops
         // separate from the main stain and dry first.
         let pool = r * fade * (0.28 + 0.72 * spread)

@@ -97,6 +97,26 @@ static void paint(cairo_t *cr, int width, int height, const chess_Canvas *canvas
             image(cr, buttons, x, y, w, h, rgb%3 * 256, rgb/3 * 128, rgb%3 == 2 ? 512 : 256, 128);
             if (r < 1) cairo_restore(cr);
             continue;
+        case 21: {
+            cairo_save(cr);
+            cairo_translate(cr, x, y);
+            cairo_rotate(cr, h);
+            if (d->count) {
+                double edge = d->count == 1 ? -w/2 : w/2;
+                cairo_move_to(cr, -w/2, edge);
+                cairo_line_to(cr, -w/2, w*.286);
+                cairo_line_to(cr, w/2, -w*.286);
+                cairo_line_to(cr, w/2, edge);
+                cairo_clip(cr);
+            }
+            cairo_rectangle(cr, -w/2, -w/2, w, w);
+            cairo_clip(cr);
+            cairo_scale(cr, w/256, w/256);
+            cairo_set_source_surface(cr, atlas, -128 - (int)(rgb%6)*256, -128 - (int)(rgb/6)*256);
+            cairo_paint_with_alpha(cr, r);
+            cairo_restore(cr);
+            continue;
+        }
         case 4:
             image(cr, atlas, x-w/2, y-w/2, w, w, rgb%6 * 256, rgb/6 * 256, 256, 256);
             continue;

@@ -134,6 +134,25 @@ function paint(memory, ptr, count, atlas, buttons, background, width, height) {
       if (size < 1) ctx.restore();
       continue;
     }
+    if (op === 21) {
+      const part = words[i + 7];
+      ctx.save();
+      ctx.translate(x, y);
+      ctx.rotate(h);
+      ctx.globalAlpha = size;
+      if (part) {
+        const edge = part === 1 ? -w / 2 : w / 2;
+        ctx.beginPath();
+        ctx.moveTo(-w / 2, edge);
+        ctx.lineTo(-w / 2, w * .286);
+        ctx.lineTo(w / 2, -w * .286);
+        ctx.lineTo(w / 2, edge);
+        ctx.clip();
+      }
+      ctx.drawImage(atlas, (rgb % 6) * 256, Math.floor(rgb / 6) * 256, 256, 256, -w / 2, -w / 2, w, w);
+      ctx.restore();
+      continue;
+    }
     if (op === 4) {
       ctx.drawImage(atlas, (rgb % 6) * 256, Math.floor(rgb / 6) * 256, 256, 256, x - w / 2, y - w / 2, w, w);
       continue;

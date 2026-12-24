@@ -105,6 +105,111 @@ test "cuts linger across queued legs and disappear with reduced motion" {
     assert g.units[2].moving()
 }
 
+test "hit stop holds every mover on its route while the simulation and queue run" {
+    let g = fixture()
+    let log = Log {}
+    let t = Table { local: 1 }
+    let c = Canvas { items: [Draw {}; 1536], count: 0 }
+    place(mut g, 0, 1, 0, PAWN)
+    place(mut g, 0, 0, 1, BISHOP)
+    place(mut g, 2, -3, 1, ROOK)
+    assert submit(mut g, 2, Order { origin: hex(0, 1), to: Hex {} }, false) == 0
+    assert submit(mut g, 2, Order { origin: Hex {}, to: hex(0, -1) }, true) == 0
+    assert submit(mut g, 4, Order { origin: hex(2, -3), to: hex(2, 1) }, false) == 0
+    for k in 0..12 {
+        frame(mut t, mut g, mut log, 1280.0, 900.0, 0, 1, 0, 100.0)
+        draw(mut c, mut t, g)
+    }
+    assert t.hits == 1 && t.stop_ms == 82
+    assert casualty(t, 1).kind == BISHOP && casualty(t, 0).kind == 0
+    let start = visible_position(t, g.units[2])
+    let other = visible_position(t, g.units[4])
+    assert start.length() < 0.000001
+    assert other.minus(point(hex(2, -2))).length() < 0.000001
+    t.paused = 1
+    frame(mut t, mut g, mut log, 1280.0, 900.0, 0, 1, 0, 100.0)
+    assert t.stop_ms == 82 && elapsed_hit(t, t.impacts[0]) == 0.0
+    t.paused = 0
+    frame(mut t, mut g, mut log, 1280.0, 900.0, 0, 1, 0, 60.0)
+    assert g.units[2].pos.y < start.y && g.units[4].pos.y > other.y && g.now == START + 1260
+    assert visible_position(t, g.units[2]).y == start.y
+    assert visible_position(t, g.units[4]).y == other.y
+    assert t.motion_ms == 1200 && t.stop_ms == 22
+    frame(mut t, mut g, mut log, 1280.0, 900.0, 0, 1, 0, 22.0)
+    let previous = start
+    let neighbor = other
+    for k in 0..30 {
+        frame(mut t, mut g, mut log, 1280.0, 900.0, 0, 1, 0, 20.0)
+        let p = visible_position(t, g.units[2])
+        let q = visible_position(t, g.units[4])
+        assert p.y < previous.y && previous.y - p.y < 0.020
+        assert q.y > neighbor.y && q.y - neighbor.y < 0.020
+        previous = p
+        neighbor = q
+    }
+    assert t.following == 0 && previous.y == g.units[2].pos.y
+    frame(mut t, mut g, mut log, 1280.0, 900.0, 0, 1, 0, 900.0)
+    draw(mut c, mut t, g)
+    assert t.hits == 0 && g.units[2].anchor == hex(0, -1)
+}
+
+test "a stop spans a queued turn without cutting the corner and reduced motion clears it" {
+    let g = fixture()
+    let log = Log {}
+    let t = Table { local: 1 }
+    let c = Canvas { items: [Draw {}; 1536], count: 0 }
+    place(mut g, 0, 1, 0, PAWN)
+    assert submit(mut g, 2, Order { origin: hex(0, 1), to: Hex {} }, false) == 0
+    assert submit(mut g, 2, Order { origin: Hex {}, to: hex(-1, 0) }, true) == 0
+    frame(mut t, mut g, mut log, 1280.0, 900.0, 0, 1, 0, 1160.0)
+    strike(mut t, Event { action: CAPTURE, piece: Piece { side: 1, kind: BISHOP } })
+    frame(mut t, mut g, mut log, 1280.0, 900.0, 0, 1, 0, 0.0)
+    frame(mut t, mut g, mut log, 1280.0, 900.0, 0, 1, 0, 100.0)
+    let p = visible_position(t, g.units[2])
+    assert g.units[2].pos.x < 0.0 && p.x == 0.0 && p.y > 0.0
+    frame(mut t, mut g, mut log, 1280.0, 900.0, 0, 1, 0, 20.0)
+    assert visible_position(t, g.units[2]).x < 0.0
+    reduce_motion(mut t, 1)
+    draw(mut c, mut t, g)
+    assert visible_position(t, g.units[2]).x == g.units[2].pos.x
+    assert t.stop_ms == 0 && t.following == 0
+    for i in 0..c.count.to_u64() { assert c.items[i].op != FRAGMENT }
+    assert casualty(t, 1).kind == BISHOP
+    strike(mut t, Event { action: CAPTURE, piece: Piece { kind: KING } })
+    assert t.stop_ms == 0
+}
+
+test "moving losses use the last visible contact and respect board flips" {
+    for rival in [QUEEN, ROOK] {
+        let g = fixture()
+        let log = Log {}
+        let t = Table { local: 1 }
+        place(mut g, 0, 0, 0, QUEEN)
+        place(mut g, 0, 4, 1, rival)
+        assert submit(mut g, 2, Order { origin: Hex {}, to: hex(0, 4) }, false) == 0
+        assert submit(mut g, 3, Order { origin: hex(0, 4), to: Hex {} }, false) == 0
+        for k in 0..150 {
+            frame(mut t, mut g, mut log, 1280.0, 900.0, 0, 1, 0, 20.0)
+            if t.hits > 0 { break }
+            trace(mut t, g)
+        }
+        assert t.impacts[0].pos.y > 2.0
+        assert impact_axis(t, t.impacts[0]).y > 0.0
+        t.flipped = 1
+        assert impact_axis(t, t.impacts[0]).y < 0.0
+        if rival == QUEEN {
+            assert t.hits == 2 && t.stop_ms == 82
+            assert t.impacts[1].pos.y < 2.0
+        } else {
+            assert t.hits == 1 && t.stop_ms == 82
+            let p = visible_position(t, g.units[2])
+            assert p.y == g.units[2].pos.y
+            frame(mut t, mut g, mut log, 1280.0, 900.0, 0, 1, 0, 82.0)
+            assert visible_position(t, g.units[2]).y == p.y && g.units[2].pos.y > p.y
+        }
+    }
+}
+
 test "motion and results use only dark shadows inside the board" {
     let g = fixture()
     let log = Log {}
@@ -126,6 +231,29 @@ test "motion and results use only dark shadows inside the board" {
     assert g.outcome == 2
 }
 
+test "a full exchange preserves every casualty and leaves room for controls" {
+    let g = Game { now: START }
+    setup(mut g)
+    let t = Table { local: 1, focused: 1, layout: layout(1280.0, 900.0, 0) }
+    let c = Canvas { items: [Draw {}; 1536], count: 0 }
+    for i in 0..12 {
+        let piece = Piece { kind: PAWN, side: (i % 2).to_u32() }
+        remember(mut t, Event { at: START, tile: hex(i.to_i32() / 2 - 3, 0), piece, action: INTERCEPTION }, true)
+    }
+    assert t.hits == 12 && t.events == 6
+    for touch in [0u32, 1] {
+        t.layout = if touch == 0 { layout(1280.0, 900.0, 0) } else { layout(320.0, 528.0, 1) }
+        draw(mut c, mut t, g)
+        let halves = 0u32
+        let controls = 0u32
+        for i in 0..c.count.to_u64() {
+            if c.items[i].op == FRAGMENT { halves += 1 }
+            if c.items[i].op == BUTTON_ART { controls += 1 }
+        }
+        assert halves == 24 && controls >= 2 && c.count.to_u64() < c.items.len()
+    }
+}
+
 test "the final capture fades on a stopped online clock" {
     let g = fixture()
     let log = Log {}
@@ -139,6 +267,23 @@ test "the final capture fades on a stopped online clock" {
     assert t.finish_ms == 800
     assert g.now == START
     assert g.outcome == 1
+}
+
+test "simultaneous king and pawn losses share one longer stop" {
+    let g = fixture()
+    let log = Log {}
+    let t = Table { online: 1, paused: 1 }
+    g.outcome = 1
+    for kind in [PAWN, KING, PAWN] {
+        strike(mut t, Event { action: CAPTURE, at: START, piece: Piece { side: 1, kind } })
+    }
+    assert t.stop_ms == 140
+    frame(mut t, mut g, mut log, 1280.0, 900.0, 0, 1, 0, 16.0)
+    frame(mut t, mut g, mut log, 1280.0, 900.0, 0, 1, 0, 100.0)
+    assert t.stop_ms == 40 && t.finish_ms == 0
+    frame(mut t, mut g, mut log, 1280.0, 900.0, 0, 1, 0, 45.0)
+    assert t.stop_ms == 0 && t.finish_ms == 5 && g.now == START
+    for i in 0..t.hits { assert elapsed_hit(t, t.impacts[i]) == 5.0 }
 }
 
 test "opening and six-power limits are independent" {

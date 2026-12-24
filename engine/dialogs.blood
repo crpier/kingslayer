@@ -310,6 +310,7 @@ pub fn draw(mut c: Canvas, mut t: Table, g: Game) -> u32 {
     }
     let board = idle(g)
     let threats = [danger(g, board, 0), danger(g, board, 1)]
+    while t.hits > 0 && elapsed_hit(t, t.impacts[t.hits - 1]) >= 1500.0 { t.hits -= 1 }
     if t.reduced == 0 { trace(mut t, g) }
     draw_board(mut c, t, g, threats)
     if l.touch == 0 { desktop(mut c, mut t, g, threats) }

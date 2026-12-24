@@ -98,14 +98,15 @@ export function instantiate(module) {
     return errors[wasm.command(game, sides.indexOf(side), buffer, CAPACITY)];
   }
   function showEvents(table, recent) {
-    const events = recent.slice(-6);
+    // Send the whole recent batch. A cluster of arrivals can otherwise
+    // displace casualties before the renderer sees the first snapshot.
     const d = data();
-    events.forEach(({ at, tile, piece, kind }, i) => {
+    recent.forEach(({ at, tile, piece, kind }, i) => {
       const winner = kind.Overpowered;
       d.set([at, tile.q, tile.r, sides.indexOf(piece.side), kinds.indexOf(piece.kind),
         actions.indexOf(winner ? 'Overpowered' : kind), winner ? kinds.indexOf(winner) : 0], i * 7);
     });
-    wasm.ui_events(table, buffer, events.length * 7);
+    wasm.ui_events(table, buffer, recent.length * 7);
   }
   return { wasm, game, log, buffer, alloc, data, restore, apply, showEvents, snapshot(previous) {
     wasm.snapshot(game, log, buffer, CAPACITY);

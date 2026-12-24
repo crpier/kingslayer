@@ -1,0 +1,190 @@
+namespace chess
+
+priv const FRAGMENT: u32 = 21
+
+// Keep the impact in board coordinates. The picture can be flipped,
+// paused or resized during the cut, independently of the simulation.
+@repr(C) @derive(Copy)
+pub struct Impact {
+    event: Event = Event {}
+    born: u64 = 0
+    pos: Point = Point {}
+    direction: Point = Point {}
+}
+
+priv fn elapsed_hit(t: Table, hit: Impact) -> f64 {
+    (t.motion_ms + t.finish_ms - hit.born).to_f64()
+}
+
+priv fn strike(mut t: Table, ev: Event) {
+    let hit = Impact { event: ev, born: t.motion_ms + t.finish_ms, pos: point(ev.tile),
+        direction: Point { y: if ev.piece.side == WHITE { 1.0 } else { -1.0 } } }
+    // The log gives the nearest hex. For a mid-flight collision use the
+    // actual last pose, which may be halfway between two hexes.
+    let nearest_victim = 0.79
+    let nearest_attacker = if ev.action == CAPTURE { 0.40 } else { 0.92 }
+    for j in 0..t.cuts.len() {
+        let cut = t.cuts[j]
+        if cut.id == NONE || hit.born - cut.at > 150 { continue }
+        let d = cut.end.minus(point(ev.tile)).length()
+        if cut.piece.side == ev.piece.side {
+            if ev.action != CAPTURE && cut.piece.kind == ev.piece.kind && d < nearest_victim {
+                nearest_victim = d
+                hit.pos = cut.end
+            }
+        } else if d < nearest_attacker && (ev.winner == 0 || cut.piece.kind == ev.winner) {
+            if ev.action == INTERCEPTION && power(cut.piece.kind) != power(ev.piece.kind) { continue }
+            nearest_attacker = d
+            let v = cut.end.minus(point(cut.origin))
+            let length = v.length()
+            if length > 0.001 { hit.direction = Point { x: v.x / length, y: v.y / length } }
+        }
+    }
+    t.hits = std.num.min(t.hits + 1, t.impacts.len())
+    for j in 1..t.hits { t.impacts[t.hits - j] = t.impacts[t.hits - j - 1] }
+    t.impacts[0] = hit
+    // A trade is one stop. A king lost in the same tick extends it.
+    if t.reduced == 0 {
+        t.stop_ms = std.num.max(t.stop_ms, if ev.piece.kind == KING { 140u64 } else { 82u64 })
+    }
+}
+
+// Only the presentation clock stops. The simulation, network snapshots
+// and input keep their original cadence.
+priv fn motion_delta(mut t: Table, ms: u64) -> u64 {
+    // Online events arrive before ui_frame. The elapsed time leading up
+    // to the first contact frame must not consume the stop itself.
+    if t.stop_ms > 0 && t.following == 0 { return 0 }
+    let held = std.num.min(t.stop_ms, ms)
+    t.stop_ms -= held
+    ms - held
+}
+
+priv fn impact_axis(t: Table, hit: Impact) -> Point {
+    let sign = if t.flipped == 0 { 1.0 } else { -1.0 }
+    Point { x: sign * hit.direction.x, y: sign * hit.direction.y }
+}
+
+// Indexed by stable ID: online snapshots compact the array of survivors.
+// Retain the next waypoint so a turn during the stop still goes through
+// the corner. Idle pieces can receive an order during the stop too.
+@repr(C) @derive(Copy)
+pub struct Pose {
+    pos: Point = Point {}
+    next: Hex = Hex {}
+    speed: f64 = 0.0
+    active: u32 = 0
+}
+
+priv fn follow(mut pose: Pose, dest: Point, mut seconds: f64) -> bool {
+    let delta = dest.minus(pose.pos)
+    let d = delta.length()
+    if d < 0.000001 || pose.speed == 0.0 { pose.pos = dest; return true }
+    let distance = pose.speed * seconds
+    if distance >= d {
+        seconds -= d / pose.speed
+        pose.pos = dest
+        return true
+    }
+    pose.pos.x += delta.x * distance / d
+    pose.pos.y += delta.y * distance / d
+    false
+}
+
+priv fn sync_poses(mut t: Table, g: Game, ms: u64) {
+    if t.stop_ms == 0 && t.following == 0 { return }
+    t.following = 0
+    for i in 0..g.count {
+        let u = g.units[i]
+        if u.piece.kind == 0 { continue }
+        let live = live_position(t, u)
+        let next = if u.moving() { u.route.tiles[0] } else { u.anchor }
+        let pose = t.poses[u.id]
+        let caught = true
+        if pose.active != 0 {
+            // Recover 82 ms over roughly half a second. Only spend the
+            // time left after reaching a waypoint on the following leg.
+            let seconds = ms.to_f64() * 1.16 / 1000.0
+            if pose.next != next { caught = follow(mut pose, point(pose.next), mut seconds) }
+            if caught {
+                pose.next = next
+                if u.moving() { pose.speed = u.speed }
+                caught = follow(mut pose, live, mut seconds)
+            }
+        }
+        if caught {
+            pose = Pose { pos: live, next, speed: u.speed, active: if t.stop_ms > 0 { 1 } else { 0 } }
+        }
+        t.poses[u.id] = pose
+        if pose.active != 0 { t.following = 1 }
+    }
+}
+
+priv fn fragment(mut c: Canvas, piece: Piece, p: Point, size: f64, angle: f64, opacity: f64, part: u32) {
+    add_draw(mut c, Draw { op: FRAGMENT, color: 6 - piece.kind + piece.side * 6,
+        x: p.x.to_f32(), y: p.y.to_f32(), w: size.to_f32(), h: angle.to_f32(),
+        size: opacity.to_f32(), count: part })
+}
+
+// Throw a fan along the incoming line of attack. Streaks break up into
+// falling drops as the two halves separate; the pool stays on the tile.
+priv fn spray(mut c: Canvas, hit: Impact, p: Point, axis: Point, r: f64, f: f64) {
+    let flight = 1.0 - (1.0 - f) * (1.0 - f) * (1.0 - f)
+    let seed = phase(hit.event.at, 173) + hit.event.piece.side.to_f64() * 0.37
+    let n: u64 = if hit.event.piece.kind == KING { 29 } else { 18 }
+    for k in 0..n {
+        let a = seed + k.to_f64() * 0.381
+        let reach = r * (0.32 + flight) * (0.8 + phase(k * 23, 41) * 1.24)
+        let across = wave(a) * reach * 0.85
+        let along = (0.25 + phase(k * 31, 47) * 0.85) * reach
+        let dx = along * axis.x - across * axis.y
+        let dy = along * axis.y + across * axis.x
+        let drop = Point { x: p.x + dx, y: p.y + dy + 1.42 * r * f * f }
+        let width = r * (1.0 - f) * (0.037 + phase(k * 29, 53) * 0.085)
+        let tint = if k % 4 == 0 { 0xc01830 } else if k % 3 == 0 { CLOT } else { GARNET }
+        if k % 2 == 0 && f < 0.45 {
+            let tail = 0.94 - 2.0 * f
+            taper(mut c, drop, Point { x: drop.x - dx * tail, y: drop.y - dy * tail }, width * 2.0, tint)
+        }
+        shape(mut c, 3, drop, width, 0.0, tint)
+    }
+}
+
+priv fn deaths(mut c: Canvas, t: Table) {
+    if t.reduced != 0 { return }
+    let r = t.layout.radius
+    for j in 0..t.hits {
+        let hit = t.impacts[j]
+        let age = elapsed_hit(t, hit)
+        if age >= 700.0 { break }
+        let piece = hit.event.piece
+        let king = piece.kind == KING
+        let f = age / (if king { 548.0 } else { 410.0 })
+        if f >= 1.0 { continue }
+        let axis = impact_axis(t, hit)
+        let p = screen(t, hit.pos)
+        let flight = f * (2.0 - f)
+        let fade = 1.0 - f * f
+        let d = r * (0.34 + flight * 0.54)
+        let center = Point { x: p.x + axis.x * d, y: p.y + axis.y * d + r * f * f * 0.78 }
+        let size = r * (1.72 - flight * 0.38)
+        if j < 4 { spray(mut c, hit, p, axis, r, f) }
+        // The two cuts use complementary clips of the original piece.
+        // Draw the severed crown and the heavier foot on opposing arcs.
+        for i in 0..2 {
+            let side = if i == 0 { -1.0 } else { 1.0 }
+            let q = Point { x: center.x + side * r * (0.05 + flight * 0.96),
+                y: center.y + side * r * (0.04 + flight * 0.56) }
+            fragment(mut c, piece, q, size, side * flight * 1.5, fade, i.to_u32() + 1)
+        }
+        let cut = (1.0 - f * 2.9).max(0.0)
+        if cut > 0.0 {
+            let a = Point { x: center.x - r * 1.45, y: center.y + r * 0.83 }
+            let b = Point { x: center.x + r * 1.45, y: center.y - r * 0.83 }
+            taper(mut c, center, a, r * 0.34 * cut, CLOT)
+            taper(mut c, center, b, r * 0.34 * cut, CLOT)
+            taper(mut c, center, a, r * 0.19 * cut, BLOOD)
+            taper(mut c, center, b, r * 0.19 * cut, BLOOD)
+        }
+    }
+}

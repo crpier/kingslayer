@@ -11,7 +11,8 @@ await mkdir(output, { recursive: true });
 const fps = 30;
 const intro = process.argv.includes('--intro');
 const buttons = process.argv.includes('--buttons');
-const name = buttons ? 'blood-buttons' : intro ? 'blood-intro' : 'blood-duel';
+const captures = process.argv.includes('--captures');
+const name = captures ? 'captures' : buttons ? 'blood-buttons' : intro ? 'blood-intro' : 'blood-duel';
 const browser = await chromium.launch({ executablePath: process.env.WEB_CHROMIUM });
 const encoder = spawn('ffmpeg', ['-loglevel', 'error', '-y', '-framerate', String(fps), '-f', 'image2pipe',
   '-vcodec', 'mjpeg', '-i', '-', '-an', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-crf', '15',
@@ -103,7 +104,26 @@ async function recordMatch(page, shot, tick) {
     await key('Enter');
     await tick(4020);
   }
-  const actions = new Map([
+  // Both pawns intercept in the center. The knights cross in the air,
+  // then take a bishop each before White lands on the king.
+  const actions = new Map(captures ? [
+    [96, () => white(0, 4)], [100, () => black('s')],
+    [104, async () => { await white(0, 3); await black('Down', 's'); }],
+    [111, async () => { await white(0, 2); await black('Down', 's'); }],
+    [118, async () => { await white(0, 1); await black('Down', 's'); }],
+    [148, async () => { await white(0, 0); await black('Down', 's'); }],
+    [151, () => black('Right', 'Right', 'Right', 'Up', 'Up', 'Up', 'Up', 'Up', 's')],
+    [155, () => black('Left', 'Down', 'Down', 's')],
+    [160, () => black('Left', 'Down', 'Down', 's')],
+    [166, () => black('Left', 'Left', 'Down', 'Down', 's')],
+    [171, () => white(-3, 5)], [177, () => white(-2, 3)],
+    [182, () => white(-1, 1)], [187, () => white(1, -1)],
+    [201, () => black('Left', 'Down', 'Down', 's')],
+    [224, () => white(2, -3)], [235, () => black('Down', 'Down', 's')],
+    [237, () => aim(0, 0)], [264, () => white(2, -5)],
+    [278, () => page.mouse.move(1100, 400)],
+    [314, () => white(0, -5)], [318, () => page.mouse.move(1100, 400)],
+  ] : [
     [80, () => white(0, 4)], [92, () => aim(0, 3)],
     [98, () => black('s', 'Down')], [104, () => black('s')],
     [105, () => white(0, 3)], [111, () => white(0, 2)], [114, () => black('Down', 's')],
@@ -124,6 +144,8 @@ async function recordMatch(page, shot, tick) {
     if (intro && i === 112) await white(0, 4);
     if (intro && i === 130) await white(0, 3);
     if (!intro) await actions.get(i)?.();
-    await shot(4020 + i * 1000 / fps);
+    const time = 4020 + i * 1000 / fps;
+    if (captures && i < 180) await tick(time);
+    else await shot(time);
   }
 }

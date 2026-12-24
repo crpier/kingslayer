@@ -75,11 +75,21 @@ pub struct Table {
     motion_ms: u64 = 0, sheet_ms: u64 = 0, sheet: u32 = 0
     // At most six live movers per side, plus one fading leg per mover.
     cuts: [Cut; 24] = [Cut {}; 24]
+    // Impacts outlive the six-line event history during busy exchanges.
+    impacts: [Impact; 12] = [Impact {}; 12], hits: u64 = 0
+    snapshot_ms: u64 = 0, last_event_ms: u64 = 0
+    stop_ms: u64 = 0, following: u32 = 0
+    poses: [Pose; 91] = [Pose {}; 91]
 }
 
 @export("ui_reduce_motion")
 pub fn reduce_motion(mut t: Table, reduced: u32) {
-    if reduced != 0 && t.reduced == 0 { t.cuts = [Cut {}; 24] }
+    if reduced != 0 && t.reduced == 0 {
+        t.cuts = [Cut {}; 24]
+        t.poses = [Pose {}; 91]
+        t.stop_ms = 0
+        t.following = 0
+    }
     t.reduced = reduced
 }
 
@@ -99,12 +109,13 @@ priv fn frozen(t: Table) -> bool {
     t.paused != 0 || t.focused == 0 || t.blocked != 0 || t.layout.small != 0 || t.dialog != 0
 }
 
-priv fn remember(mut t: Table, ev: Event) {
+priv fn remember(mut t: Table, ev: Event, fresh: bool) {
     if ev.action == DROPPED {
         t.error = 8
         t.error_until = ev.at + 1500
         return
     }
+    if fresh && ev.action >= CAPTURE && ev.action <= OVERPOWERED { strike(mut t, ev) }
     for i in 0..5 { t.recent[5 - i] = t.recent[4 - i] }
     t.recent[0] = ev
     t.events = std.num.min(t.events + 1, 6)
@@ -128,28 +139,33 @@ pub fn frame(mut t: Table, mut g: Game, mut log: Log, w: f64, h: f64, touch: u32
     // settle locally without advancing the simulation or moving any pieces.
     if g.outcome != 0 {
         if focused != 0 && blocked == 0 && t.dialog == 0 && t.layout.small == 0 {
-            t.finish_ms = std.num.min(800, t.finish_ms + ms.to_u64())
+            let delta = motion_delta(mut t, ms.to_u64())
+            t.finish_ms = std.num.min(800, t.finish_ms + delta)
+            sync_poses(mut t, g, delta)
         }
         return
     }
     t.finish_ms = 0
     if frozen(t) { return }
-    t.motion_ms += ms.to_u64()
+    let delta = motion_delta(mut t, ms.to_u64())
+    t.motion_ms += delta
     if t.online != 0 {
         t.predicted = std.num.min(650, t.predicted + ms.to_u64())
-        return
+    } else {
+        step(mut g, mut log, ms)
+        for i in 0..log.count { remember(mut t, log.events[i], true) }
+        if t.local == 0 && g.now >= t.cpu_at {
+            cpu(mut g, 1, t.level == 0)
+            t.cpu_at = g.now + cadence(t.level)
+        }
     }
-    step(mut g, mut log, ms)
-    for i in 0..log.count { remember(mut t, log.events[i]) }
-    if t.local == 0 && g.now >= t.cpu_at {
-        cpu(mut g, 1, t.level == 0)
-        t.cpu_at = g.now + cadence(t.level)
-    }
+    sync_poses(mut t, g, delta)
 }
 
 @export("ui_state")
 pub fn state(mut t: Table, paused: u32, error: u32, now: f64, forfeit: u32) {
     t.paused = paused
+    t.snapshot_ms = now.to_u64()
     t.predicted = 0
     t.forfeit = forfeit
     if error != 0 {
@@ -160,20 +176,25 @@ pub fn state(mut t: Table, paused: u32, error: u32, now: f64, forfeit: u32) {
 
 @export("ui_events")
 pub fn events(mut t: Table, data: [f64]) {
+    // A snapshot repeats recent events. Compare with the previous batch,
+    // so two losses in the same tick both play, and neither plays twice.
+    let after = t.last_event_ms
     t.events = 0
     for i in 0..(data.len() / 7) {
         let k = i * 7
+        let at = data[k].to_u64()
+        t.last_event_ms = std.num.max(t.last_event_ms, at)
         remember(mut t, Event {
-            at: data[k].to_u64(), tile: hex(data[k + 1].to_i32(), data[k + 2].to_i32()),
+            at, tile: hex(data[k + 1].to_i32(), data[k + 2].to_i32()),
             piece: Piece { side: data[k + 3].to_u32(), kind: data[k + 4].to_u32() },
             action: data[k + 5].to_u32(), winner: data[k + 6].to_u32(),
-        })
+        }, at > after && at + 350 >= t.snapshot_ms)
     }
 }
 
 // Only extrapolate the sprite. A server snapshot must confirm a landing,
 // capture or refund before it can affect the controls or legal orders.
-priv fn visible_position(t: Table, u: Unit) -> Point {
+priv fn live_position(t: Table, u: Unit) -> Point {
     if !u.moving() || t.predicted == 0 { return u.pos }
     let dest = point(u.route.tiles[0])
     let delta = dest.minus(u.pos)
@@ -181,6 +202,11 @@ priv fn visible_position(t: Table, u: Unit) -> Point {
     let d = delta.length()
     if d <= step { return dest }
     Point { x: u.pos.x + delta.x * step / d, y: u.pos.y + delta.y * step / d }
+}
+
+priv fn visible_position(t: Table, u: Unit) -> Point {
+    if t.following != 0 && t.poses[u.id].active != 0 { return t.poses[u.id].pos }
+    live_position(t, u)
 }
 
 priv fn scale(t: Table) -> f64 {

@@ -280,6 +280,7 @@ priv fn draw_board(mut c: Canvas, t: Table, g: Game, threats: [bool; 2]) {
             }
         }
     }
+    deaths(mut c, t)
     if g.outcome != 0 {
         let depth = if t.reduced != 0 { 1.0 } else { t.finish_ms.to_f64() / 800.0 }
         veil(mut c, 0.0, 0.0, t.layout.w, t.layout.h, 0x090105, 0.51 * depth * (2.0 - depth))

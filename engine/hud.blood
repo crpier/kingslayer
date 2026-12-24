@@ -42,6 +42,17 @@ priv fn readiness(g: Game, i: u64) -> str {
     "Ready"
 }
 
+// Keep the casualty visible on its own side even when another event
+// immediately takes over the shared notice or both players lose a piece.
+priv fn casualty(t: Table, side: u32) -> Piece {
+    for i in 0..t.hits {
+        let hit = t.impacts[i]
+        if elapsed_hit(t, hit) >= 1450.0 { break }
+        if hit.event.piece.side == side { return hit.event.piece }
+    }
+    Piece {}
+}
+
 priv fn desktop(mut c: Canvas, mut t: Table, g: Game, threats: [bool; 2]) {
     let w = t.layout.w
     let h = t.layout.h
@@ -79,8 +90,16 @@ priv fn desktop(mut c: Canvas, mut t: Table, g: Game, threats: [bool; 2]) {
             let tint = if cost > free { RED } else { side_color(side) }
             label(mut c, style, x + dir * 160.0, py, 14.0, tint, 66.0, "Cost $cost")
         }
-        label(mut c, style, x, y + dir * 52.0, 13.0, if threats[j] { RED } else { SOFT }, 190.0,
-            if threats[j] { "King threatened  ·  Lost $lost" } else { "Lost $lost" })
+        let victim = casualty(t, side)
+        let ly = y + dir * 52.0
+        if victim.kind != 0 {
+            sprite(mut c, Point { x: x - dir * 15.0, y: ly }, 16.0, victim)
+            let detail = if threats[j] { "King threatened" } else { "Lost $lost" }
+            label(mut c, style, x, ly, 14.0, RED, 214.0, "${name(victim.kind)} fell  ·  $detail")
+        } else {
+            label(mut c, style, x, ly, 13.0, if threats[j] { RED } else { SOFT }, 190.0,
+                if threats[j] { "King threatened  ·  Lost $lost" } else { "Lost $lost" })
+        }
         let eta = next_landing(g, side)
         if eta > 0 {
             label(mut c, style, x, y + dir * 74.0, 15.0, ACCENT, 160.0, "Next landing ${seconds_text(eta)}")
@@ -168,11 +187,14 @@ priv fn mobile(mut c: Canvas, mut t: Table, g: Game, threats: [bool; 2]) {
         let col = if wide { width } else { (width - 6.0) / 2.0 }
         let px = if wide { x } else { x + j.to_f64() * (col + 6.0) }
         let py = if wide { 69.0 + j.to_f64() * 19.0 } else { 51.0 }
-        sprite(mut c, Point { x: px + 8.0, y: py }, 12.0, Piece { side, kind: KING })
+        let victim = casualty(t, side)
+        let loss = !finished && victim.kind != 0
+        sprite(mut c, Point { x: px + 8.0, y: py }, 12.0, if loss { victim } else { Piece { side, kind: KING } })
         let info = if finished { "${side_name(side)} lost: ${g.losses[j]}" }
             else if threats[j] { "${side_name(side)}: King in danger!" }
+            else if loss { "${side_name(side)}: −${name(victim.kind)} · ${free_power(g, side)}/6" }
             else { "${side_name(side)}: ${free_power(g, side)}/6 free power" }
-        label(mut c, LEFT, px + 21.0, py, 13.0, if !finished && threats[j] { RED } else { CREAM }, col - 21.0, info)
+        label(mut c, LEFT, px + 21.0, py, 13.0, if loss || (!finished && threats[j]) { RED } else { CREAM }, col - 21.0, info)
     }
     let bottom = t.layout.cy + t.layout.radius * 5.5 * ROOT3
     let expanded = if wide { h >= 365.0 } else { bottom < h - 141.0 }
@@ -251,7 +273,9 @@ priv fn banner(mut c: Canvas, t: Table, g: Game) {
     if g.outcome != 0 {
         let width = if l.touch != 0 { (l.w - 32.0).min(320.0) } else { 416.0 }
         let center = l.w / 2.0
-        let fade = if t.reduced == 0 { 1.0 - t.finish_ms.to_f64() / 800.0 } else { 0.0 }
+        let delay = if g.outcome <= 2 || g.outcome == 5 { 380.0 } else { 0.0 }
+        if t.reduced == 0 && t.finish_ms.to_f64() < delay { return }
+        let fade = if t.reduced == 0 { (800.0 - t.finish_ms.to_f64()) / (800.0 - delay) } else { 0.0 }
         let y = l.h / 2.0 - 14.0 * fade * fade
         let side = (g.outcome - 1) % 2
         let result = if g.outcome >= 5 { "Draw" } else { "${side_name(side)} wins" }
