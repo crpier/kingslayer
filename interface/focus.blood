@@ -1,0 +1,32 @@
+namespace shell
+
+// Calculated after applying layout, while the host can still inspect the
+// old focused node. Opening/closing the dialog synchronously fires focus
+// events, so the host performs the returned actions once the call ends.
+priv const OPEN_DIALOG: u32 = 1
+priv const CLOSE_DIALOG: u32 = 2
+priv const REMEMBER: u32 = 4
+priv const TITLE_FOCUS: u32 = 8
+
+@export("panel_focus")
+pub fn focus(visible: bool, open: bool, owned: bool, changed: bool, unavailable: bool) -> u32 {
+    if visible {
+        if !open { return OPEN_DIALOG | TITLE_FOCUS }
+        if owned && (changed || unavailable) { return TITLE_FOCUS }
+        return 0
+    }
+    if !open { return 0 }
+    if owned { CLOSE_DIALOG | REMEMBER } else { CLOSE_DIALOG }
+}
+
+// Closing a dialog can restore its opener before the board is ready.
+// Wait only while focus remains there or falls back to the document.
+priv const CANCEL_RETURN: u32 = 0
+priv const WAIT_RETURN: u32 = 1
+priv const FOCUS_BOARD: u32 = 2
+
+@export("panel_return")
+pub fn focus_return(open: bool, opener: bool, body: bool, board: bool, foreground: bool) -> u32 {
+    if open || (!opener && !body) { return CANCEL_RETURN }
+    if board && foreground { FOCUS_BOARD } else { WAIT_RETURN }
+}

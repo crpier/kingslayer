@@ -1,0 +1,491 @@
+namespace chess
+
+// A browser tab owns one client. The host retains the seat token and the
+// actual socket. A generation identifies a dial, including failed attempts.
+priv const MAX_SAFE: u64 = 9007199254740991
+priv const DIALING: u32 = 1
+priv const LIVE: u32 = 2
+priv const FAILED: u32 = 3
+priv const RETRYABLE: u32 = 4
+priv const HEARTBEAT: f64 = 5000.0
+priv const AUTH_TIMEOUT: f64 = 7000.0
+priv const CREATE_TIMEOUT: f64 = 12000.0
+
+@derive(std.Json, Copy)
+priv struct Flags {
+    @std.Json(rename: "White") white: bool
+    @std.Json(rename: "Black") black: bool
+}
+
+fn Flags.mask(f: Flags) -> u32 {
+    (if f.white { 1u32 } else { 0u32 }) + (if f.black { 2u32 } else { 0u32 })
+}
+
+priv fn phase_id(phase: str) -> u32 {
+    match phase {
+        "lobby" => LOBBY, "playing" => PLAYING, "paused" => PAUSED,
+        "reconnecting" => RECONNECTING, "finished" => ENDED, _ => 0
+    }
+}
+
+priv fn seat_id(side: str) -> u32 {
+    if side == "White" { 1 } else if side == "Black" { 2 } else { 0 }
+}
+
+@derive(std.Json)
+priv struct Snapshot {
+    @std.Json(rename: "type") tag: str
+    v: u32, room: str, side: str, round: u64, phase: str
+    connected: Flags, ready: Flags, rematch: Flags
+    pauseBy: Option<str>, forfeit: Option<str>, remainingMs: Option<f64>
+    ack: u64
+    @std.Json(raw) view: str
+    blocked: bool = false
+}
+
+priv fn Snapshot.valid(s: Snapshot, room: str) -> bool {
+    if s.v != 1 || s.room != room || s.round == 0 || s.round > MAX_SAFE || s.ack > MAX_SAFE ||
+        phase_id(s.phase) == 0 || seat_id(s.side) == 0 { return false }
+    if s.pauseBy is .Some(who) { if seat_id(who) == 0 { return false } }
+    if s.forfeit is .Some(who) { if seat_id(who) == 0 { return false } }
+    if s.remainingMs is .Some(ms) { if ms < 0.0 { return false } }
+    if s.phase == "lobby" { s.view == "null" } else { s.view.starts_with("{") }
+}
+
+priv struct Pending {
+    kind: str, json: str, key: str = "", coalesce: bool = false
+}
+
+priv struct Client {
+    room: str = "", link: u32 = 0, generation: u64 = 0, dialing: bool = false
+    attempts: u64 = 0, due: f64 = 0.0, seq: u64 = 0, nonce: u64 = 0
+    awaiting: bool = false, verifying: bool = false, remaining_until: f64 = -1.0
+    surface: u32 = 1, screen: str = "", feedback: str = "", failure: str = ""
+    creating: bool = false, create_until: f64 = 0.0
+    suspended: bool = false
+    offline: bool = false, started: bool = false, blocked: bool = false
+    round: u64 = 0
+    seat: Lobby = Lobby { phase: 0, side: 0, connected: 0, ready: 0, rematch: 0, proposer: 0, forfeit: 0 }
+    inbox: Vec<Pending> = []
+}
+
+// A full state can supersede an adjacent state with the same public
+// transitions. Preserve both sides of input interruptions under pressure.
+priv fn enqueue(mut c: Client, move entry: Pending) {
+    let n = c.inbox.len()
+    if entry.coalesce && n > 0 && c.inbox[n-1].coalesce && c.inbox[n-1].key == entry.key {
+        c.inbox[n-1] = move entry
+        return
+    }
+    c.inbox.push(move entry)
+    if n < 64 { return }
+    for i in 0..n {
+        if c.inbox[i].kind == "state" && c.inbox[i].key == c.inbox[i+1].key {
+            let _ = c.inbox.try_remove(i)
+            return
+        }
+    }
+    for i in 0..n {
+        if c.inbox[i].kind == "error" && c.inbox[i+1].kind == "error" {
+            let _ = c.inbox.try_remove(i)
+            return
+        }
+    }
+    for i in 0..n {
+        for j in (i+1)..(n+1) {
+            if c.inbox[i].kind == c.inbox[j].kind {
+                let _ = c.inbox.try_remove(i)
+                return
+            }
+        }
+    }
+}
+
+priv fn gate(mut c: Client, blocked: bool, force: bool) {
+    if !force && c.blocked == blocked { return }
+    c.blocked = blocked
+    enqueue(mut c, Pending { kind: if blocked { "block" } else { "unblock" },
+        json: if blocked { "{\"type\":\"block\",\"blocked\":true}" } else { "{\"type\":\"block\",\"blocked\":false}" } })
+}
+
+priv fn reset_board(mut c: Client) {
+    enqueue(mut c, Pending { kind: "offline", json: "{\"type\":\"offline\"}" })
+}
+
+@derive(std.Json)
+priv struct ClientEvent {
+    action: str, now: f64, foreground: bool, online: bool, ready: bool
+    value: str = "", board_error: str = ""
+}
+
+@derive(std.Json)
+priv struct Creation {
+    method: str = "POST"
+    mode: str = "same-origin"
+    redirect: str = "error"
+    cache: str = "no-store"
+    headers: Map<str, str> = Map.new()
+}
+
+@derive(std.Json)
+priv struct Effects {
+    fields: Map<str, str> = Map.new()
+    board: bool = false, create: Option<Creation> = .None, cancel: bool = false
+    socket: Option<str> = .None, wait: f64 = -1.0, send: str = "", seq: u64 = 0
+    leave: bool = false, forget: bool = false, claim: str = ""
+    focus_title: bool = false, focus_board: bool = false
+    copy: bool = false, select: bool = false, reload: bool = false
+}
+
+priv fn invitation(hash: str) -> str {
+    if !hash.starts_with("#join=") { return "" }
+    let room = hash[6..hash.len()]
+    if room_id(room) { room.clone() } else { "invalid" }
+}
+
+priv fn present(mut c: Client, surface: u32) {
+    c.surface = surface
+    c.feedback = ""
+}
+
+priv fn end_session(mut c: Client, mut fx: Effects, explicit: bool) {
+    fx.leave = explicit
+    fx.forget = true
+    if explicit && c.link == LIVE { fx.send = "{\"type\":\"leave\"}" }
+    if c.started || c.offline {
+        reset_board(mut c)
+        gate(mut c, true, true)
+    }
+    let inbox = c.inbox.clone()
+    c = Client { inbox: move inbox, generation: c.generation, blocked: c.blocked, suspended: c.suspended }
+}
+
+priv fn connect_client(mut c: Client, e: ClientEvent) {
+    if c.link == 0 || c.link >= FAILED || c.dialing || !e.foreground || !e.online { return }
+    c.generation += 1
+    c.dialing = true
+    c.link = DIALING
+    c.seq = 0
+    c.nonce = 0
+    c.verifying = false
+    c.awaiting = false
+    c.due = e.now + AUTH_TIMEOUT
+}
+
+priv fn failed(mut c: Client, reason: str, retry: bool) {
+    c.failure = reason.clone()
+    c.link = if retry { RETRYABLE } else { FAILED }
+    c.dialing = false
+    c.due = 0.0
+    c.feedback = ""
+    if c.surface == ASK_LEAVE || c.surface == ASK_RESIGN { c.surface = 5 }
+}
+
+priv fn lost(mut c: Client, e: ClientEvent) {
+    if c.link == 0 || c.link >= FAILED { return }
+    c.dialing = false
+    c.link = DIALING
+    c.due = 0.0
+    if c.surface == ASK_RESIGN || (c.surface == 5 && c.seat.phase >= PLAYING && c.seat.phase < ENDED) { c.surface = 0 }
+    if !e.foreground || !e.online { return }
+    let delays: [f64; 8] = [500.0, 1000.0, 2000.0, 4000.0, 5000.0, 5000.0, 5000.0, 5000.0]
+    if c.attempts >= 8 {
+        failed(mut c, "We couldn’t reach the room. It may have closed, or the network may be unavailable.", true)
+        return
+    }
+    c.due = e.now + delays[c.attempts]
+    c.attempts += 1
+}
+
+priv fn ping(mut c: Client, mut fx: Effects, now: f64) {
+    c.nonce += 1
+    c.awaiting = true
+    c.due = now + HEARTBEAT
+    fx.send = "{\"type\":\"ping\",\"nonce\":${c.nonce}}"
+}
+
+priv fn network_event(mut c: Client, e: ClientEvent, mut fx: Effects) {
+    if c.link == 0 || c.link >= FAILED { return }
+    match e.action {
+        "lost" => lost(mut c, e),
+        "closed" => {
+            if e.value == "4001" { failed(mut c, "This seat was opened in another tab.", false) }
+            else if e.value == "4004" { failed(mut c, "The room has closed.", false) }
+            else { lost(mut c, e) }
+        },
+        "suspend" => { c.link = DIALING; c.dialing = false; c.due = 0.0 },
+        "visibility" => {
+            if !e.foreground {
+                if c.link == LIVE { c.verifying = true; c.awaiting = false }
+                if c.link == LIVE || !c.dialing { c.due = 0.0 }
+            } else if c.link == LIVE {
+                c.verifying = true
+                ping(mut c, mut fx, e.now)
+            } else { connect_client(mut c, e) }
+        },
+        "timer" => {
+            if c.due == 0.0 || e.now < c.due { return }
+            c.due = 0.0
+            if !c.dialing { connect_client(mut c, e) }
+            else if c.link == DIALING || c.awaiting { lost(mut c, e) }
+            else if e.foreground { ping(mut c, mut fx, e.now) }
+        },
+        _ => {}
+    }
+}
+
+priv fn receive_frame(mut c: Client, e: ClientEvent) -> Option<Snapshot> {
+    if !c.dialing { return .None }
+    let doc = std.json.Cursor.new(e.value)
+    let tag = doc.str_or("type", "") ?? ""
+    if tag == "pong" && c.link == LIVE && c.awaiting && (doc.u64_or("nonce", 0) ?? 0) == c.nonce {
+        c.awaiting = false
+        c.verifying = false
+        c.due = if e.foreground { e.now + HEARTBEAT } else { 0.0 }
+    } else if tag == "error" {
+        let message = doc.str_or("message", "") ?? ""
+        if message.trim().is_empty() { message = "The room rejected that action." }
+        if doc.bool_or("fatal", false) ?? false { failed(mut c, message, false) }
+        else if c.link == LIVE {
+            if !c.screen.is_empty() { c.feedback = message.clone() }
+            if c.started { enqueue(mut c, Pending { kind: "error", json: "{\"type\":\"error\",\"message\":${std.json.encode(message)}}" }) }
+        }
+    } else if tag == "state" {
+        let s = std.json.decode<Snapshot>(e.value) ?? { return .None }
+        if !s.valid(c.room) { return .None }
+        if c.link != LIVE {
+            c.link = LIVE
+            c.due = if e.foreground { e.now + HEARTBEAT } else { 0.0 }
+        }
+        c.attempts = 0
+        let phase = phase_id(s.phase)
+        let previous = c.seat.phase
+        if phase != LOBBY {
+            if !c.started || s.round != c.round || (phase == ENDED && previous != ENDED) ||
+                (phase == PLAYING && (previous == PAUSED || previous == RECONNECTING) && c.surface == 5) { present(mut c, 0) }
+            c.started = true
+        }
+        c.seat = Lobby { phase, side: seat_id(s.side) - 1, connected: s.connected.mask(),
+            ready: s.ready.mask(), rematch: s.rematch.mask(), proposer: seat_id(s.pauseBy.clone() ?? ""),
+            forfeit: seat_id(s.forfeit.clone() ?? "") }
+        c.round = s.round
+        c.remaining_until = if s.remainingMs is .Some(ms) { e.now + ms } else { -1.0 }
+        if phase != LOBBY { return .Some(move s) }
+    }
+    .None
+}
+
+priv fn send_order(mut c: Client, mut fx: Effects, command_json: str, resign: bool) {
+    if c.seq >= MAX_SAFE || c.seat.phase < PLAYING || c.seat.phase == ENDED { return }
+    if !resign && (c.blocked || c.seat.phase != PLAYING) { return }
+    c.seq += 1
+    fx.seq = c.seq
+    fx.send = "{\"type\":\"command\",\"seq\":${c.seq},\"round\":${c.round},\"command\":$command_json}"
+}
+
+priv fn client_action(mut c: Client, e: ClientEvent, mut fx: Effects) {
+    let live = c.link == LIVE && e.foreground
+    match e.action {
+        "navigate" => {
+            let room = invitation(e.value)
+            if c.link != 0 && c.room == room { return }
+            if c.link != 0 || (room.is_empty() && (c.screen == "invite" || c.screen == "invalid")) {
+                end_session(mut c, mut fx, false)
+            }
+            c.creating = false
+            let surface: u32 = if room == "invalid" { 4 } else if !room.is_empty() { 3 } else if c.offline { 0 } else { 1 }
+            c.room = move room
+            present(mut c, surface)
+        },
+        "claimed" => {
+            if !room_id(e.value) { return }
+            c.creating = false
+            c.room = e.value.clone()
+            c.link = DIALING
+            present(mut c, 5)
+            connect_client(mut c, e)
+        },
+        "create" => {
+            if c.creating || c.link != 0 { return }
+            c.creating = true
+            c.create_until = e.now + CREATE_TIMEOUT
+            c.feedback = ""
+            let request = Creation {}
+            request.headers.insert("Content-Type", "application/json")
+            fx.create = .Some(move request)
+        },
+        "created" => {
+            if !c.creating { return }
+            c.creating = false
+            if e.now >= c.create_until || !room_id(e.value) {
+                unavailable(mut c)
+            } else { fx.claim = e.value.clone() }
+        },
+        "join" => {
+            if c.screen == "invite" && invitation(e.value) == c.room { fx.claim = c.room.clone() }
+        },
+        "copy" => { fx.copy = c.screen == "lobby" && c.seat.side == WHITE },
+        "reload" => { fx.reload = !e.board_error.is_empty() },
+        "storage" => { c.creating = false; c.feedback = "Allow session storage so this tab can restore your seat." },
+        "random" => { c.feedback = "Couldn’t generate a private seat token. Reload the page and try again." },
+        "unavailable" => unavailable(mut c),
+        "copied" => { if c.screen == "lobby" { c.feedback = "Invite copied." } },
+        "selected" => {
+            if c.screen == "lobby" && c.seat.side == WHITE {
+                fx.select = true
+                c.feedback = "Link selected. Copy it to send to your friend."
+            }
+        },
+        "offline" => {
+            if c.screen != "choose" { return }
+            c.creating = false
+            c.offline = true
+            reset_board(mut c)
+            present(mut c, 0)
+        },
+        "online" | "menu" => {
+            if c.link != 0 { present(mut c, 5) }
+            else if c.offline { present(mut c, 2) }
+        },
+        "close" => {
+            if c.screen == "leave" || c.screen == "resign" { present(mut c, 5) }
+            else if c.screen == "invite" || c.screen == "invalid" { end_session(mut c, mut fx, true) }
+            else if c.offline || c.started {
+                if c.started && c.seat.phase != ENDED && (c.link != LIVE || c.seat.phase != PLAYING) { return }
+                c.creating = false
+                present(mut c, 0)
+            }
+        },
+        "leave" => {
+            if c.link >= FAILED { end_session(mut c, mut fx, true) }
+            else if c.link != 0 { present(mut c, ASK_LEAVE) }
+        },
+        "resign" => present(mut c, ASK_RESIGN),
+        "confirm" => {
+            if c.screen == "leave" { end_session(mut c, mut fx, true) }
+            else if c.screen == "resign" {
+                if live { send_order(mut c, mut fx, "{\"op\":\"resign\"}", true) }
+                if fx.seq != 0 { present(mut c, 0) }
+                else { c.feedback = "The connection isn’t ready. Try again when you’re back online." }
+            }
+        },
+        "retry" => {
+            if c.link != RETRYABLE { return }
+            c.link = DIALING
+            c.attempts = 0
+            present(mut c, 5)
+            connect_client(mut c, e)
+        },
+        "order" => { if live { send_order(mut c, mut fx, e.value, false) } },
+        "ready" | "pause" | "resume" | "rematch" => {
+            if !live { return }
+            let s = c.seat
+            let vote = pause_vote(s.phase, s.proposer, s.side + 1)
+            let op = if e.action == "ready" && s.phase == LOBBY && !Lobby.mine(s, s.ready) { "ready" }
+                else if e.action == "rematch" && s.phase == ENDED && !Lobby.mine(s, s.rematch) { "rematch" }
+                else if (e.action == "pause" || e.action == "resume") && vote == RESUME_VOTE { "resume" }
+                else if e.action == "pause" && vote == PAUSE_VOTE { "pause" } else { return }
+            fx.send = "{\"type\":\"$op\"}"
+            c.feedback = ""
+        },
+        _ => network_event(mut c, e, mut fx)
+    }
+}
+
+priv fn unavailable(mut c: Client) {
+    c.creating = false
+    c.feedback = "Couldn’t create a room. Online play may be unavailable here."
+}
+
+priv fn refresh(mut c: Client, e: ClientEvent, mut fx: Effects) {
+    let ms = (c.remaining_until - e.now).max(0.0)
+    let seconds = if c.remaining_until < 0.0 { -1 } else { (ms / 1000.0).ceil().to_i32() }
+    let out = LobbyText {}
+    if c.link == 0 { entry_panel(mut out, c.surface, c.creating) }
+    else { room_panel(mut out, c.seat, c.surface, c.link, c.started, c.offline, e.online, seconds) }
+    let screen = out.fields.get_cloned("screen") ?? ""
+    fx.focus_title = !screen.is_empty() && screen != c.screen
+    c.screen = move screen
+    if c.screen == "ended" { LobbyText.put(mut out, "detail", c.failure) }
+    if !c.feedback.is_empty() { LobbyText.put(mut out, "feedback", c.feedback) }
+    if !e.board_error.is_empty() {
+        LobbyText.put(mut out, "board-status", e.board_error)
+        LobbyText.put(mut out, "reload", "show")
+    } else if !e.ready { LobbyText.put(mut out, "board-status", "Preparing the board…") }
+    if out.fields.contains("link") { LobbyText.put(mut out, "url", "/#join=${c.room}") }
+    LobbyText.put(mut out, "trigger", if c.link != 0 { "Match" } else { "Online" })
+    fx.fields = move out.fields
+    fx.board = c.offline || c.started
+    fx.focus_board = fx.board && c.screen.is_empty() && e.ready && e.foreground
+    if c.creating { fx.wait = (c.create_until - e.now).max(0.0).ceil() }
+    if c.due > 0.0 { fx.wait = (c.due - e.now).max(0.0).ceil() }
+    if c.screen == "reconnecting" && seconds > 0 && e.foreground {
+        let tick = (ms - (seconds - 1).to_f64() * 1000.0 + 1.0).max(50.0)
+        if fx.wait < 0.0 || fx.wait > tick { fx.wait = tick }
+    }
+    gate(mut c, !fx.board || !c.screen.is_empty() || (c.started && (c.link != LIVE || c.verifying || !e.foreground)), false)
+}
+
+// A page in the back-forward cache is suspended even when visibilityState
+// has not changed yet. Only a matching pageshow can resume it. A normal
+// first pageshow must not start a second connection or send a stray ping.
+priv fn lifecycle(mut c: Client, mut event: ClientEvent) {
+    match event.action {
+        "window:pagehide" => {
+            c.suspended = true
+            event.action = "suspend"
+        },
+        "window:pageshow" => {
+            if c.suspended { event.action = "visibility" }
+            c.suspended = false
+        },
+        "window:online" | "visibilitychange" => { event.action = "visibility" },
+        "window:offline" => { event.action = "lost" },
+        _ => {}
+    }
+    if c.suspended { event.foreground = false }
+}
+
+priv fn dispatch_client(mut c: Client, move e: ClientEvent) -> Effects {
+    lifecycle(mut c, mut e)
+    let fx = Effects {}
+    let creating = c.creating
+    let previous = if c.dialing { c.generation } else { 0 }
+    let received: Option<Snapshot> = .None
+    if e.action == "timer" && c.creating && e.now >= c.create_until { unavailable(mut c) }
+    else if e.action == "frame" { received = receive_frame(mut c, e) }
+    else { client_action(mut c, e, mut fx) }
+    refresh(mut c, e, mut fx)
+    fx.cancel = creating && !c.creating && e.action != "created"
+    // Absent means keep the current socket. An empty path releases it.
+    if c.dialing && c.generation != previous { fx.socket = .Some("/api/online?room=${c.room}") }
+    else if !c.dialing && previous != 0 { fx.socket = .Some("") }
+    if received is .Some(s) {
+        s.blocked = c.blocked
+        let a = c.seat
+        let key = "${c.generation}:${a.side}:${c.round}:${a.phase}:${s.ack}:${c.blocked}:${a.proposer}:${a.forfeit}:${c.remaining_until >= 0.0}:${a.connected}:${a.ready}:${a.rematch}"
+        enqueue(mut c, Pending { kind: "state", json: std.json.encode(s), key: move key, coalesce: c.blocked || !e.ready })
+    }
+    fx
+}
+
+@export("ui_client_open")
+pub fn client_open() -> u64 { std.hot.box_new<Client>(Client {}) }
+
+@export("ui_client_event")
+pub fn client_event(handle: u64, bytes: [u8], mut out: [u8]) -> u32 {
+    let e = std.json.decode_bytes<ClientEvent>(bytes) ?? { return 0 }
+    let .Some(c) = std.hot.try_box_take<Client>(handle) else { return 0 }
+    defer { std.hot.box_put<Client>(handle, move c) }
+    let result = std.json.encode(dispatch_client(mut c, move e))
+    if result.len() > out.len() { return 0 }
+    copy_text(mut out, result)
+}
+
+@export("ui_client_take")
+pub fn client_take(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(c) = std.hot.try_box_take<Client>(handle) else { return 0 }
+    defer { std.hot.box_put<Client>(handle, move c) }
+    let .Some(entry) = c.inbox.try_remove(0) else { return 0 }
+    copy_text(mut out, entry.json)
+}

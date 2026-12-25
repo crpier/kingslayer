@@ -1,0 +1,95 @@
+namespace pages
+
+fn safe_area(minimum: u32) -> str {
+    let style: str = "padding:"
+    for edge in ["top", "right", "bottom", "left"] {
+        let size = "env(safe-area-inset-$edge)"
+        if minimum > 0 { size = "max(${minimum}px, $size)" }
+        style = "$style $size"
+    }
+    "$style;"
+}
+
+fn board_style(mut p: Page) {
+    p.rule("@font-face", "font-family: Bodoni; src: url(BodoniModa.ttf); font-weight: 400 900;")
+    p.rule("@font-face", "font-family: Plex; src: url(IBMPlexMono-Medium.ttf);")
+    p.rule("@font-face", "font-family: Adwaita; src: url(AdwaitaSans-Regular.ttf);")
+    p.rule("@font-face", "font-family: Liberation; src: url(LiberationSerif-Bold.ttf);")
+    p.rule(":root", "font: 14px Plex, monospace;")
+    p.rule("body", "height: 100dvh; display: flex; flex-direction: column; overflow: hidden; ${safe_area(0)}")
+    p.rule("[hidden], body:not([data-board-active]) header", "display: none !important;")
+    p.rule("header", "flex: 0 0 40px; min-height: 0;")
+    p.rule("body:fullscreen:not([data-online-room]) header:has(#status[data-state=focused]):not(:focus-within)",
+        "flex-basis: 0; overflow: clip;")
+    p.rule("#stage", "position: relative; flex: 1 1 0; min-height: 0; overflow: hidden; background: url(scenery.png) center / cover;")
+    p.rule("canvas", "display: block; width: 100%; height: 100%;")
+    p.rule("#canvas[inert]", "visibility: hidden;")
+    p.rule("#stage:not([data-board-painted]) canvas", "opacity: 0;")
+    p.rule(":focus-visible", "outline: 2px solid #fff4ea; outline-offset: -2px;")
+    p.line("@media (pointer: coarse) {")
+    p.rule("header", "flex-basis: 56px;")
+    p.rule("#canvas", "touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none;")
+    p.line("}")
+    p.rule("#interlude", "position: absolute; inset: 0; overflow: auto; align-content: center; text-align: center; padding: 16px;")
+    p.rule("#interlude-title", "font: 400 clamp(1.7rem, 5vmin, 3rem) Georgia, serif;")
+    p.rule("#retry", "min-height: 44px; padding: 0 18px;")
+}
+
+fn surface_style(mut p: Page) {
+    p.rule(".surface", "position: relative;")
+    p.rule(".surface > canvas", "pointer-events: none;")
+    p.rule(".surface > :not(canvas)", "position: absolute; margin: 0; padding: 0; border: 0; overflow: hidden;")
+    p.rule(".surface > :not(canvas,button,input)", "width: 1px; height: 1px; clip-path: inset(50%); top: 0; left: 0;")
+    p.rule(".surface button", "background: transparent; color: transparent; cursor: pointer; -webkit-tap-highlight-color: transparent;")
+    p.rule(".surface button:disabled", "cursor: default;")
+    p.rule(".surface > input", "padding: 8px; background: $INK; color: $PAPER; border: 1px solid $EDGE; font: 13px Plex, monospace; text-overflow: ellipsis;")
+    p.rule("#fullscreen:hover", "background: #ffffff10;")
+    p.line("@media (forced-colors: active) {")
+    p.rule(".surface > button", "border: 1px solid ButtonText; color: ButtonText; background: ButtonFace;")
+    p.line("}")
+    p.rule("dialog", "max-width: none; padding: 0; color: inherit; overflow: auto; overscroll-behavior: contain; isolation: isolate;")
+    p.rule("dialog", "max-height: calc(100dvh - 24px - env(safe-area-inset-top) - env(safe-area-inset-bottom));")
+    p.rule("dialog", "border: 1px solid $EDGE; border-radius: 2px; background: linear-gradient(160deg, #1d242d, #101419 64%); box-shadow: 0 16px 70px #030103db;")
+    p.rule("dialog::backdrop", "background: #070507cf;")
+}
+
+fn animate(mut p: Page, selector: str, name: str, timing: str, frames: str) {
+    p.rule(selector, "animation: $name $timing;")
+    p.rule("@keyframes $name", frames)
+}
+
+fn scene_style(mut p: Page) {
+    let hero = "[data-screen=choose]"
+    let scene = "$hero .title-scene"
+    let phone = "$hero[data-portrait]"
+    let mask = "linear-gradient(90deg, black 92%, transparent)"
+    p.rule("dialog$hero", "max-height: 100dvh; border: 0; background: #020102; box-shadow: none; ${safe_area(0)}")
+    p.rule(".title-scene", "display: none;")
+    p.rule(scene, "display: block; position: fixed; top: 40%; left: 74%; height: min(100dvh, 83vw); translate: -74% -40%;")
+    p.rule(scene, "aspect-ratio: 1672 / 941; background: url(title.webp) center / contain no-repeat; pointer-events: none;")
+    p.rule(scene, "mask-image: linear-gradient(transparent, black 5%, black 93%, transparent), $mask; mask-composite: intersect;")
+    p.rule("$hero::after", "content: ''; position: fixed; inset: 0; pointer-events: none; mix-blend-mode: screen;")
+    p.rule("$hero::after", "background: radial-gradient(ellipse at 74% 46%, #bbd4ff12, transparent 33%);")
+    p.rule("$phone .title-scene", "height: 56dvh; top: 0; left: 50%; translate: -74.5% 0; mask-image: linear-gradient(black 68%, transparent), $mask;")
+    p.rule("$phone::after", "background: radial-gradient(ellipse at 50% 24%, #bbd4ff12, transparent 36%);")
+    p.line("@media (prefers-reduced-motion: no-preference) {")
+    animate(mut p, scene, "reveal", "1.2s ease-out", "from { opacity: .4; transform: scale(1.035); }")
+    animate(mut p, "$hero::after", "pulse", "5s ease-in-out infinite alternate", "from { opacity: .12; } to { opacity: 1; }")
+    animate(mut p, "$hero #room", "stamp", ".55s ease-out", "from { opacity: 0; transform: translateY(8px); }")
+    animate(mut p, "dialog[open]:not($hero)", "enter", ".2s ease-out", "from { opacity: .25; }")
+    p.line("}")
+}
+
+fn missing_style(mut p: Page) {
+    p.rule("main", "position: relative; isolation: isolate; display: flex; min-height: 100vh; min-height: 100dvh; ${safe_area(24)} text-align: center;")
+    p.rule("main", "background: linear-gradient(${DARK}88, ${DARK}88), url(/scenery.png) center / cover;")
+    p.rule(".message", "width: min(100%, 30rem); margin: auto;")
+    p.rule(".crest", "display: block; width: 62px; margin: 0 auto 20px; color: $ACCENT;")
+    p.rule(".eyebrow", "margin: 0 0 8px; color: $ACCENT; font-size: .69rem; letter-spacing: .2em; text-transform: uppercase;")
+    p.rule("h1", "margin: 0; font: 400 clamp(2rem, 6vmin, 3.25rem)/1.07 Georgia, serif; text-wrap: balance;")
+    p.rule("p", "margin: 14px 0 0; color: #c3b9b9; line-height: 1.55;")
+    p.rule("a", "display: inline-flex; min-height: 44px; align-items: center; gap: .6em; margin-top: 23px; padding: 0 18px;")
+    p.rule("a", "border: 1px solid #dc1f3a; border-radius: 4px; color: $PAPER; background: #210c12; text-decoration: none;")
+    p.rule("a:hover", "border-color: $ACCENT; color: $ACCENT;")
+    p.rule("a:focus-visible", "outline: 2px solid #ff6671; outline-offset: 3px;")
+}

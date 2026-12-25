@@ -1,19 +1,41 @@
 namespace chess
 
-// Fixed records consumed by the Canvas 2D host. The game places every
-// primitive, including text, hit regions, route segments and atlas crops.
-@repr(C) @derive(Copy)
+// Fixed 128-byte commands followed by a shared UTF-8 buffer. Labels
+// consume their bytes in display order; geometry never stores text.
+@repr(C) @derive(Copy, Eq)
 pub struct Draw {
     op: u32 = 0, color: u32 = 0
     x: f32 = 0.0, y: f32 = 0.0, w: f32 = 0.0, h: f32 = 0.0, size: f32 = 0.0
-    count: u32 = 0, text: [u8; 144] = [0; 144]
+    count: u32 = 0, geometry: [f32; 24] = [0.0; 24]
 }
 
 @repr(C)
-pub struct Canvas { items: [Draw; 1536], count: u32 }
+pub struct Canvas {
+    items: [Draw; 1536] = [Draw {}; 1536]
+    text: [u8; 16384] = [0; 16384]
+    used: u32 = 0, count: u32 = 0
+}
 
 @export("ui_canvas_size")
 pub fn canvas_size() -> u32 { std.mem.size_of<Canvas>().to_u32() }
+
+@export("ui_text_offset")
+pub fn text_offset() -> u32 { std.mem.size_of<[Draw; 1536]>().to_u32() }
+
+@export("ui_text_size")
+pub fn text_size(c: Canvas) -> u32 { c.used }
+
+// Compare just the active commands and label bytes. Both hosts swap
+// buffers when they present a frame, retaining the previous one on idle.
+@export("ui_changed")
+pub fn canvas_changed(a: Canvas, b: Canvas) -> u32 { changed(a, b) }
+
+pub fn changed(a: Canvas, b: Canvas) -> u32 {
+    if a.count != b.count || a.used != b.used { return 1 }
+    for i in 0..a.count.to_u64() { if a.items[i] != b.items[i] { return 1 } }
+    for i in 0..a.used.to_u64() { if a.text[i] != b.text[i] { return 1 } }
+    0
+}
 
 priv const CREAM: u32 = 0xfff3ec
 priv const SOFT: u32 = 0xc3cbd3
@@ -45,11 +67,13 @@ priv fn add_draw(mut c: Canvas, d: Draw) {
 }
 
 priv fn label(mut c: Canvas, style: u32, x: f64, y: f64, size: f64, color: u32, max: f64, text: [u8]) {
-    let d = Draw { op: style, color, x: x.to_f32(), y: y.to_f32(), w: max.to_f32(), size: size.to_f32() }
-    let n = std.num.min(d.text.len(), text.len())
-    for i in 0..n { d.text[i] = text[i] }
-    d.count = n.to_u32()
-    add_draw(mut c, d)
+    let start = c.used.to_u64()
+    if c.count.to_u64() >= c.items.len() || start + text.len() + 1 > c.text.len() { return }
+    for i in 0..text.len() { c.text[start + i] = text[i] }
+    c.text[start + text.len()] = 0
+    c.used += text.len().to_u32() + 1
+    add_draw(mut c, Draw { op: style, color, x: x.to_f32(), y: y.to_f32(), w: max.to_f32(),
+        size: size.to_f32(), count: text.len().to_u32() })
 }
 
 priv fn rect(mut c: Canvas, x: f64, y: f64, w: f64, h: f64, radius: f64, color: u32) {
@@ -63,16 +87,26 @@ priv fn panel(mut c: Canvas, x: f64, y: f64, w: f64, h: f64) {
 }
 
 priv fn shape(mut c: Canvas, op: u32, p: Point, radius: f64, width: f64, color: u32) {
+    if op == 2 { hexagon(mut c, p, radius, width, color); return }
     add_draw(mut c, Draw { op, color, x: p.x.to_f32(), y: p.y.to_f32(), w: radius.to_f32(), size: width.to_f32() })
 }
 
 priv fn sprite(mut c: Canvas, p: Point, r: f64, piece: Piece) {
-    shape(mut c, 4, p, r * 1.54, 0.0, 6 - piece.kind + piece.side * 6)
+    piece_art(mut c, piece, p, r * 1.54, 0.0, 1.0, 0)
 }
 
 priv fn line(mut c: Canvas, a: Point, b: Point, width: f64, color: u32, dashed: bool) {
     let op: u32 = if dashed { 6 } else { 5 }
-    add_draw(mut c, Draw { op, color, x: a.x.to_f32(), y: a.y.to_f32(), w: b.x.to_f32(), h: b.y.to_f32(), size: width.to_f32() })
+    let dash: [f32; 24] = [0.0; 24]
+    if dashed {
+        let period = b.minus(a).length() / 5.0
+        if period == 0.0 { return }
+        dash[0] = (period * 0.65).to_f32()
+        dash[1] = (period * 0.35).to_f32()
+        dash[2] = (-period * 0.175).to_f32()
+    }
+    add_draw(mut c, Draw { op, color, x: a.x.to_f32(), y: a.y.to_f32(), w: b.x.to_f32(), h: b.y.to_f32(),
+        size: width.to_f32(), geometry: dash })
 }
 
 priv fn button(mut c: Canvas, mut t: Table, op: u32, x: f64, y: f64, w: f64, h: f64, text: str, primary: bool) {
@@ -84,14 +118,11 @@ priv fn button(mut c: Canvas, mut t: Table, op: u32, x: f64, y: f64, w: f64, h: 
     let row: u32 = if primary { 1 } else if danger { 2 } else { 0 }
     // Each atlas row has two short brushstrokes and one wide thumbprint.
     let col: u32 = if w > 3.2 * h { 2 } else { (t.count % 2).to_u32() }
-    let art = Draw { op: BUTTON_ART, color: 3 * row + col, x: (x - 3.0).to_f32(), y: (y - 3.0).to_f32(),
-        w: (w + 6.0).to_f32(), h: (h + 6.0).to_f32(), size: 1.0 }
-    add_draw(mut c, art)
+    let index = 3 * row + col
+    brush(mut c, b, index, 1.0)
     if t.hot == op && contains(b, t.mouse.x, t.mouse.y) && (t.hot_ms > 0 || t.reduced != 0) {
         let progress = if t.reduced != 0 { 1.0 } else { t.hot_ms.to_f64() / 180.0 }
-        art.color += 9
-        art.size = (progress * (2.0 - progress)).to_f32()
-        add_draw(mut c, art)
+        brush(mut c, b, index + 9, progress * (2.0 - progress))
     }
     let style = if t.layout.touch == 0 { CONTROL } else { CENTER }
     label(mut c, style, x + w / 2.0, y + h / 2.0, 14.0, if danger { 0xffc7c9 } else { CREAM }, w - 10.0, text)

@@ -1,7 +1,6 @@
 namespace chess
 
-// The host owns opaque game/log allocations. Only the v1 adapter sees the
-// numeric interchange buffer. Positions and speeds round-trip as doubles.
+// The host owns opaque game/log allocations. v1 serialization lives in wire.blood.
 @export("game_size")
 pub fn game_size() -> u32 { std.mem.size_of<Game>().to_u32() }
 
@@ -11,7 +10,7 @@ pub fn log_size() -> u32 { std.mem.size_of<Log>().to_u32() }
 @export("new_game")
 pub fn start_match(mut game: Game) { new_game(mut game) }
 
-priv fn new_game(mut game: Game) {
+pub fn new_game(mut game: Game) {
     game = Game {}
     setup(mut game)
 }
@@ -51,11 +50,6 @@ priv fn write_order(mut data: [f64], i: u64, order: Order) {
 }
 
 // op, id, trim index, expected count, then one move or two expected moves.
-@export("command")
-pub fn apply_command(mut game: Game, side: u32, data: [f64]) -> u32 {
-    command(mut game, side, data)
-}
-
 priv fn command(mut game: Game, side: u32, data: [f64]) -> u32 {
     if game.outcome != 0 { return FINISHED }
     let op = data[0].to_u32()
@@ -85,93 +79,8 @@ priv fn command(mut game: Game, side: u32, data: [f64]) -> u32 {
     submit(mut game, i, order, op == 2)
 }
 
-// Header: clock, last progress, outcome, two loss counters, log length,
-// unit count, event count. Unit: 12 scalars, ten hexes, two orders.
-priv const HEADER: u64 = 8
-priv const STRIDE: u64 = 42
-
-@export("restore")
-pub fn restore(mut game: Game, data: [f64]) -> u32 {
-    // Validate the aggregate with the same costs used by free_power, before
-    // replacing any part of the current position.
-    let spent: [u32; 2] = [0; 2]
-    for i in 0..data[6].to_u64() {
-        let k = HEADER + STRIDE * i
-        if data[k + 9] > 0.0 {
-            let side = data[k + 1].to_u64()
-            spent[side] += power(data[k + 2].to_u32())
-            if spent[side] > BUDGET { return FULL }
-        }
-    }
-    game.now = data[0].to_u64()
-    game.progress = data[1].to_u64()
-    game.outcome = data[2].to_u32()
-    game.losses = [data[3].to_u32(), data[4].to_u32()]
-    game.history = data[5].to_u32()
-    game.count = data[6].to_u64()
-    for i in 0..game.count {
-        let k = HEADER + STRIDE * i
-        let u = Unit {
-            id: data[k].to_u64(),
-            piece: Piece { side: data[k + 1].to_u32(), kind: data[k + 2].to_u32() },
-            anchor: hex(data[k + 3].to_i32(), data[k + 4].to_i32()),
-            pos: Point { x: data[k + 5], y: data[k + 6] },
-            speed: data[k + 7], promotion: data[k + 8].to_u32(),
-            queued: data[k + 10].to_u32(),
-        }
-        u.route.count = data[k + 9].to_u64()
-        for j in 0..u.route.count {
-            u.route.tiles[j] = hex(data[k + 12 + j * 2].to_i32(), data[k + 13 + j * 2].to_i32())
-        }
-        for j in 0..u.queued.to_u64() { u.queue[j] = read_order(data, k + 32 + j * 5) }
-        game.units[i] = u
-    }
-    0
-}
-
-@export("snapshot")
-pub fn snapshot(game: Game, log: Log, mut data: [f64]) {
-    data[0] = game.now.to_f64()
-    data[1] = game.progress.to_f64()
-    data[2] = game.outcome.to_f64()
-    data[3] = game.losses[0].to_f64()
-    data[4] = game.losses[1].to_f64()
-    data[5] = game.history.to_f64()
-    let count: u64 = 0
-    for i in 0..game.count {
-        let u = game.units[i]
-        if u.piece.kind == 0 { continue }
-        let k = HEADER + STRIDE * count
-        data[k] = u.id.to_f64()
-        data[k + 1] = u.piece.side.to_f64()
-        data[k + 2] = u.piece.kind.to_f64()
-        data[k + 3] = u.anchor.q.to_f64()
-        data[k + 4] = u.anchor.r.to_f64()
-        data[k + 5] = u.pos.x
-        data[k + 6] = u.pos.y
-        data[k + 7] = u.speed
-        data[k + 8] = u.promotion.to_f64()
-        data[k + 9] = u.route.count.to_f64()
-        data[k + 10] = u.queued.to_f64()
-        data[k + 11] = if u.moving() && u.piece.promotes(u.route.goal()) { u.promotion.to_f64() } else { 5.0 }
-        for j in 0..u.route.count {
-            data[k + 12 + j * 2] = u.route.tiles[j].q.to_f64()
-            data[k + 13 + j * 2] = u.route.tiles[j].r.to_f64()
-        }
-        for j in 0..u.queued.to_u64() { write_order(mut data, k + 32 + j * 5, u.queue[j]) }
-        count += 1
-    }
-    data[6] = count.to_f64()
-    data[7] = log.count.to_f64()
-    for i in 0..log.count {
-        let k = HEADER + STRIDE * count + 7 * i
-        let ev = log.events[i]
-        data[k] = ev.at.to_f64()
-        data[k + 1] = ev.tile.q.to_f64()
-        data[k + 2] = ev.tile.r.to_f64()
-        data[k + 3] = ev.piece.side.to_f64()
-        data[k + 4] = ev.piece.kind.to_f64()
-        data[k + 5] = ev.action.to_f64()
-        data[k + 6] = ev.winner.to_f64()
-    }
+priv fn copy_text(mut bytes: [u8], text: [u8]) -> u32 {
+    if text.len() > bytes.len() { return 0 }
+    for i in 0..text.len() { bytes[i] = text[i] }
+    text.len().to_u32()
 }

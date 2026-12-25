@@ -1,0 +1,115 @@
+namespace chess
+
+test "a repeated ready vote cannot launch without a second player" {
+    let r = Round {}
+    assert transition(mut r, READY_VOTE, WHITE, 1, 200) == PUBLISH
+    assert r.phase == LOBBY && r.ready == 1
+    assert transition(mut r, READY_VOTE, WHITE, 3, 300) == UNCHANGED
+    assert transition(mut r, REMATCH_VOTE, 1, 3, 350) == REJECT
+    assert transition(mut r, READY_VOTE, 1, 3, 400) == LAUNCH
+    assert r.phase == PLAYING && r.clock == 400 && r.expires == 0
+    assert transition(mut r, READY_VOTE, 1, 3, 500) == REJECT
+}
+
+test "both missing seats keep independent deadlines through wake and late alarms" {
+    let r = Round { phase: PLAYING, clock: 100 }
+    assert transition(mut r, DISCONNECT, 1, 1, 100) == PUBLISH
+    assert transition(mut r, DISCONNECT, WHITE, 0, 130) == PUBLISH
+    assert transition(mut r, DISCONNECT, 1, 0, 500) == UNCHANGED
+    assert r.graces[1] == 1 && r.deadline[1] == 30100
+    assert check_time(mut r, 30099) == UNCHANGED
+    assert check_time(mut r, 30100) == FORFEIT_BLACK
+    assert check_time(mut r, 31000) == FORFEIT_BLACK
+    r.deadline[0] = r.deadline[1]
+    assert check_time(mut r, 31000) == FORFEIT_WHITE
+}
+
+test "a paused room stays paused until both seats return and one resumes" {
+    let r = Round { phase: PLAYING, clock: 900 }
+    assert transition(mut r, PAUSE_VOTE, 1, 3, 900) == PUBLISH
+    assert transition(mut r, RESUME_VOTE, WHITE, 3, 900) == REJECT
+    assert transition(mut r, PAUSE_VOTE, WHITE, 3, 900) == PUBLISH
+    assert r.phase == PAUSED
+    transition(mut r, DISCONNECT, WHITE, 2, 1000)
+    transition(mut r, DISCONNECT, 1, 0, 1100)
+    transition(mut r, CONNECT, 1, 2, 1200)
+    assert r.phase == RECONNECTING && r.deadline[1] == 0 && r.deadline[0] != 0
+    transition(mut r, CONNECT, WHITE, 3, 1500)
+    assert r.phase == PAUSED && r.clock == 900 && r.expires == 1500 + PAUSED_MS
+    assert transition(mut r, RESUME_VOTE, WHITE, 3, 2000) == PUBLISH
+    assert r.phase == PLAYING && r.clock == 2000 && r.proposer == 0
+}
+
+test "disconnect cancels a rematch vote and the next round restores both grace budgets" {
+    let r = Round { phase: PLAYING, graces: [3, 2] }
+    transition(mut r, ROUND_OVER, WHITE, 3, 100)
+    assert transition(mut r, REMATCH_VOTE, 1, 3, 200) == PUBLISH
+    assert transition(mut r, DISCONNECT, 1, 1, 300) == SAVE
+    assert r.rematch == 0
+    assert transition(mut r, REMATCH_VOTE, WHITE, 1, 400) == PUBLISH
+    transition(mut r, CONNECT, 1, 3, 500)
+    assert transition(mut r, REMATCH_VOTE, 1, 3, 600) == LAUNCH
+    assert r.number == 2 && r.rematch == 0 && r.clock == 600
+    assert r.graces[0] == 0 && r.graces[1] == 0
+}
+
+priv fn pawn_order(from: i32, queued: bool) -> [f64; 14] {
+    let data: [f64; 14] = [0.0; 14]
+    data[0] = if queued { 2.0 } else { 1.0 }
+    data[1] = 18.0
+    write_order(mut data, 4, Order { origin: hex(0, from), to: hex(0, from - 1) })
+    data
+}
+
+priv fn launched() -> Game {
+    let g = Game { now: START }
+    setup(mut g)
+    g
+}
+
+test "predicted follow-ups wait for acknowledgement and replay once on a fresh snapshot" {
+    let t = Table { online: 1 }
+    let g = launched()
+    let data = pawn_order(4, false)
+    assert issue(mut t, mut g, mut data, WHITE) == 1
+    sent(mut t, 7.0)
+    for r in [3i32, 2] {
+        data = pawn_order(r, true)
+        assert issue(mut t, mut g, mut data, WHITE) == 0
+    }
+    assert g.units[18].queued == 2
+    g = launched()
+    assert reconcile(mut t, mut g, mut data, 6.0, 0) == 0
+    assert g.units[18].queued == 2 && t.outbox.count == 3
+    g = launched()
+    assert command(mut g, WHITE, pawn_order(4, false)) == 0
+    assert reconcile(mut t, mut g, mut data, 7.0, 0) == 1
+    assert read_order(data, 4).origin == hex(0, 3)
+    sent(mut t, 8.0)
+    g = launched()
+    assert command(mut g, WHITE, pawn_order(4, false)) == 0
+    assert command(mut g, WHITE, pawn_order(3, true)) == 0
+    assert reconcile(mut t, mut g, mut data, 8.0, 0) == 1
+    assert read_order(data, 4).origin == hex(0, 2)
+    assert g.units[18].queued == 2 && t.outbox.count == 1
+}
+
+test "rejected, interrupted and superseded orders cannot escape to a new connection" {
+    for mode in 0..4 {
+        let t = Table { online: 1 }
+        let g = launched()
+        let data = pawn_order(4, false)
+        t.outbox.ack = 6
+        issue(mut t, mut g, mut data, WHITE)
+        sent(mut t, 7.0)
+        data = pawn_order(3, true)
+        issue(mut t, mut g, mut data, WHITE)
+        g = launched()
+        if mode == 0 { sent(mut t, 0.0) }
+        let ack = if mode == 1 { 0.0 } else if mode == 2 { 7.0 } else { 6.0 }
+        let blocked: u32 = if mode == 3 { 1 } else { 0 }
+        assert reconcile(mut t, mut g, mut data, ack, blocked) == 0
+        assert t.outbox.count == 0 && t.outbox.sent == 0
+        assert !g.units[18].moving() && g.units[18].queued == 0
+    }
+}

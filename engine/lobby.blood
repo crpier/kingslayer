@@ -1,0 +1,199 @@
+namespace chess
+
+// Only public seat information enters the lobby. The browser applies focus
+// and resolves relative invite URLs; it keeps the credentials private.
+priv struct Lobby {
+    phase: u32, side: u32, connected: u32, ready: u32, rematch: u32
+    proposer: u32, forfeit: u32
+}
+
+fn Lobby.mine(s: Lobby, mask: u32) -> bool { (mask & (1 + s.side)) != 0 }
+priv fn Lobby.peer(s: Lobby, mask: u32) -> bool { (mask & (2 - s.side)) != 0 }
+
+// An absent button label hides that button on the web surface.
+priv struct LobbyText { fields: Map<str, str> = Map.new() }
+
+fn LobbyText.put(mut out: LobbyText, key: str, value: str) {
+    out.fields.insert(key.clone(), value.clone())
+}
+
+priv fn LobbyText.panel(mut out: LobbyText, screen: str, title: str, detail: str) {
+    out.put("screen", screen)
+    out.put("title", title)
+    out.put("detail", detail)
+}
+
+priv fn seat_status(s: Lobby, seat: u32) -> str {
+    if (s.connected & seat) == 0 { return "Not connected" }
+    if s.phase == LOBBY && (s.ready & seat) != 0 { return "Ready" }
+    "Connected"
+}
+
+priv fn pause_status(s: Lobby) -> str {
+    if s.mine(s.proposer) { return "Pause requested" }
+    "${side_name(1 - s.side)} requests a pause"
+}
+
+priv fn match_status(s: Lobby) -> str {
+    if s.phase == LOBBY {
+        return if s.peer(s.connected) { "Lobby" } else { "Waiting for friend" }
+    }
+    if s.phase == PAUSED { return "Paused" }
+    if s.phase == RECONNECTING { return "Friend reconnecting" }
+    if s.phase == ENDED {
+        if s.mine(s.rematch) { return "Rematch offered" }
+        if s.peer(s.rematch) { return "${side_name(1 - s.side)} offers a rematch" }
+        if s.forfeit != 0 { return "${side_name(s.forfeit - 1)} disconnected" }
+        return "Round ended"
+    }
+    if s.proposer != 0 { return pause_status(s) }
+    if s.peer(s.connected) { "Connected" } else { "Friend offline" }
+}
+
+priv fn lobby_controls(mut out: LobbyText, s: Lobby, offline_game: bool) {
+    let detail = if s.peer(s.connected) { "When both seats are ready, the three-second countdown begins." }
+        else if s.side == WHITE { "Share this link to invite your friend to the Black seat." }
+        else { "Waiting for White to return." }
+    out.panel("lobby", "The lobby", detail)
+    if s.side == WHITE { out.put("link", "show") }
+    if s.mine(s.ready) {
+        out.put("ready", "Ready ✓")
+        out.put("disabled", "ready")
+    } else { out.put("ready", "Ready") }
+    if offline_game { out.put("close", "Close") }
+}
+
+priv fn rematch_controls(mut out: LobbyText, s: Lobby) {
+    if s.mine(s.rematch) {
+        out.put("detail", "Waiting for your friend to accept the rematch.")
+        out.put("rematch", "Rematch offered ✓")
+        out.put("disabled", "rematch")
+    } else if s.peer(s.rematch) {
+        out.put("detail", "Your friend is ready for another round.")
+        out.put("rematch", "Accept rematch")
+    } else {
+        out.put("detail", "Play again from the same seats, or leave to choose another mode.")
+        out.put("rematch", "Offer rematch")
+    }
+    out.put("screen", "match")
+    out.put("title", "After the round")
+    out.put("close", "Back to board")
+}
+
+priv fn reconnect_text(seconds: i32) -> str {
+    if seconds < 0 { return "The match is on hold while they reconnect." }
+    if seconds == 0 { return "The reconnect window has ended. Waiting for the result…" }
+    let unit = if seconds == 1 { "second" } else { "seconds" }
+    "The match is on hold. Your friend has $seconds $unit to reconnect."
+}
+
+priv fn match_controls(mut out: LobbyText, s: Lobby, seconds: i32) {
+    out.put("resign", "Resign")
+    if s.phase == RECONNECTING {
+        out.panel("reconnecting", "Waiting for your friend", reconnect_text(seconds))
+    } else if s.phase == PAUSED {
+        out.panel("paused", "Match paused", "The shared clock is stopped. Either player can resume the match.")
+        out.put("resume", "Resume match")
+    } else {
+        let detail = if s.proposer == 0 { "Opening this panel does not stop the clock. Pause only by agreement." }
+            else { "${pause_status(s)}. Play continues until both players agree." }
+        out.panel("match", "Match controls", detail)
+        if pause_vote(s.phase, s.proposer, 1 + s.side) == RESUME_VOTE {
+            out.put("resume", "Withdraw pause request")
+        } else {
+            out.put("pause", if s.proposer != 0 { "Accept pause" } else { "Request pause" })
+        }
+        out.put("close", "Back to board")
+    }
+}
+
+// Requested surface: hidden, choose, start, invite, invalid, room, resign, leave.
+// The server phase can force a panel even with no surface requested.
+priv const ASK_RESIGN: u32 = 6
+priv const ASK_LEAVE: u32 = 7
+
+priv fn entry_panel(mut out: LobbyText, surface: u32, creating: bool) {
+    if surface == 0 { return }
+    if surface == 1 {
+        out.panel("choose", "KINGSLAYER", "Two kings. No turns. One survivor.")
+        out.put("create", if creating { "Creating room…" } else { "Play online" })
+    } else if surface == 2 {
+        out.panel("start", "Play a friend", "Create a private room and share the invite. The countdown begins when both players are ready.")
+        out.put("create", if creating { "Creating room…" } else { "Create room" })
+        out.put("close", "Back to board")
+    } else if surface == 3 {
+        out.panel("invite", "A friend invited you", "Take the Black seat. The match begins after both players are ready.")
+        out.put("join", "Join as Black")
+        out.put("close", "Back")
+    } else {
+        out.panel("invalid", "That invite is incomplete", "Ask your friend for the full invite link, or start a new room.")
+        out.put("close", "Back")
+    }
+    if creating { out.put("disabled", "create") }
+}
+
+priv fn leave_question(s: Lobby, active: bool, connected: bool) -> str {
+    if active {
+        if connected { return "Leaving an active match counts as resignation. You’ll return to mode selection." }
+        return "You’re disconnected. Leaving now will give up your saved seat; the reconnect window will still apply."
+    }
+    if s.phase == LOBBY && s.side == WHITE { return "This closes the lobby for both players." }
+    "You’ll give up your saved seat and return to mode selection."
+}
+
+// Connection: 0 no session, 1 connecting, 2 authenticated, 3 failed,
+// 4 failed with retry. Offline play can remain available under a lobby.
+priv fn room_panel(mut out: LobbyText, s: Lobby, surface: u32, connection: u32,
+    started: bool, offline_game: bool, network: bool, seconds: i32) {
+    let active = s.phase >= PLAYING && s.phase <= RECONNECTING
+    let forced = started && s.phase != ENDED
+    let who = side_name(s.side)
+    if connection >= 3 { out.put("status", "Room unavailable") }
+    else if connection == 1 {
+        if !network { out.put("status", "Network offline") }
+        else if s.phase == 0 { out.put("status", "Connecting…") }
+        else { out.put("status", "$who · Reconnecting") }
+    } else {
+        out.put("status", "$who · ${match_status(s)}")
+        let vote = pause_vote(s.phase, s.proposer, s.side + 1)
+        if vote != 0 { out.put("pauseAction", if vote == PAUSE_VOTE { "pause" } else { "resume" }) }
+    }
+    if surface == ASK_LEAVE {
+        out.panel("leave", "Leave the room?", leave_question(s, active, connection == 2))
+        out.put("confirm", "Confirm leave")
+        out.put("close", "Cancel")
+        return
+    }
+    if connection != 2 {
+        if surface == 0 && !forced { return }
+        if connection >= 3 {
+            out.panel("ended", "Room unavailable", "")
+            if connection == 4 { out.put("retry", "Retry connection") }
+            out.put("leave", "Back to mode selection")
+        } else {
+            let title = if started { "Reconnecting you" } else { "Connecting to the room" }
+            let detail = if network { "Your seat is saved. We’ll rejoin the room automatically." }
+                else { "Your seat is saved. Reconnection will start when you’re back online." }
+            out.panel("connecting", title, detail)
+            out.put("leave", "Leave room")
+        }
+        if !forced && (started || offline_game) { out.put("close", "Close") }
+        return
+    }
+    if surface == ASK_RESIGN && active {
+        let peer = side_name(1 - s.side)
+        out.panel("resign", "Resign as $who?", "$peer wins immediately. You’ll stay in the room and can offer a rematch.")
+        out.put("confirm", "Confirm resignation")
+        out.put("close", "Cancel")
+        return
+    }
+    if surface == 0 && s.phase != RECONNECTING && s.phase != PAUSED { return }
+    out.put("white", if s.side == WHITE { "White · You" } else { "White" })
+    out.put("black", if s.side == WHITE { "Black" } else { "Black · You" })
+    out.put("white-state", seat_status(s, 1))
+    out.put("black-state", seat_status(s, 2))
+    out.put("leave", "Leave room")
+    if s.phase == LOBBY { lobby_controls(mut out, s, offline_game) }
+    else if s.phase == ENDED { rematch_controls(mut out, s) }
+    else { match_controls(mut out, s, seconds) }
+}

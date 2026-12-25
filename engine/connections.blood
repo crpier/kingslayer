@@ -1,0 +1,195 @@
+namespace chess
+
+// Keep the v1 attachment independent of the transient socket ID. On wake
+// the Worker assigns new IDs to live sockets before restoring this list.
+@derive(std.Json)
+priv struct Session {
+    side: Option<str> = .None, helloBy: Option<u64>, ip: Option<str> = .None
+    ack: u64 = 0, credit: f64 = 10.0, refillAt: u64
+}
+
+@derive(std.Json)
+priv struct Peer { id: u64, session: Session }
+
+@derive(std.Json)
+priv struct Hashes {
+    @std.Json(rename: "White") white: str
+    @std.Json(rename: "Black") black: Option<str>
+}
+
+@derive(std.Json)
+priv struct Restored { record: Stored, peers: Vec<Peer>, alarm: Option<u64> = .None }
+
+@derive(std.Json)
+priv struct SocketEvent {
+    action: str, now: u64, id: u64 = 0, value: str = "", digest: str = ""
+    alarm: Option<u64> = .None, timer: u64 = 0, code: u32 = 0
+}
+
+@derive(std.Json)
+priv struct Packet {
+    id: u64, text: str = ""
+    close: bool = false, code: u32 = 0, reason: str = ""
+}
+
+// Reserved or missing codes must not be echoed to the wire. Use the
+// platform default by returning an empty code on a disconnect.
+priv fn close_reply(e: SocketEvent) -> Packet {
+    let code = e.code
+    let valid = code >= 1000 && code < 5000 && code != 1004 && code != 1005 && code != 1006 && code != 1015
+    if !valid { return Packet { id: e.id, close: true } }
+    Packet { id: e.id, close: true, code, reason: e.value.clone() }
+}
+
+priv fn problem_frame(message: str, fatal: bool) -> str {
+    "{\"type\":\"error\",\"message\":${std.json.encode(message)},\"fatal\":$fatal}"
+}
+
+priv fn terminate(mut fx: Changes, id: u64, message: str, code: u32, reason: str) {
+    fx.packets.push(Packet { id, text: problem_frame(message, true), close: true, code, reason: reason.clone() })
+}
+
+priv fn expire_pending(mut s: Server, mut fx: Changes, mut e: Turn) {
+    let i = s.peers.len()
+    while i > 0 {
+        i -= 1
+        let session = s.peers[i].session
+        if session.helloBy is .Some(at) {
+            if e.now >= at {
+                terminate(mut fx, s.peers[i].id, "Timed out waiting for hello.", 1008, "Online protocol error")
+                let _ = s.peers.try_remove(i)
+            }
+        } else if session.side is .Some(name) { e.connected = e.connected | seat_id(name) }
+    }
+}
+
+priv fn admit(mut s: Server, mut fx: Changes, event: SocketEvent) {
+    let pending = 0u32
+    let same = 0u32
+    for peer in s.peers {
+        if peer.session.ip is .Some(ip) {
+            pending += 1
+            if ip == event.value { same += 1 }
+        }
+    }
+    if pending >= 12 || same >= 4 { fx.status = 429; return }
+    let session = Session { ip: .Some(event.value.clone()), helloBy: .Some(event.now + 5000), refillAt: event.now }
+    fx.status = 101
+    fx.attachment = .Some(session.clone())
+    s.peers.push(Peer { id: event.id, session: move session })
+}
+
+priv fn claim_seat(mut s: Server, mut fx: Changes, mut e: Turn, mut peer: Peer, digest: str) -> bool {
+    if digest.is_empty() {
+        terminate(mut fx, peer.id, "Expected a v1 hello with a valid seat token.", 1008, "Online protocol error")
+        return false
+    }
+    if digest == s.hashes.white { e.side = WHITE }
+    else {
+        if s.hashes.black is .None && s.round.phase == LOBBY {
+            s.hashes.black = .Some(digest.clone())
+            fx.dirty = true
+        } else if (s.hashes.black.clone() ?? "") != digest {
+            terminate(mut fx, peer.id, "Both seats are already claimed.", 1008, "Online protocol error")
+            return false
+        }
+        e.side = 1
+    }
+    let owner = side_name(e.side)
+    for i in 0..s.peers.len() {
+        if s.peers[i].session.side is .Some(name) {
+            if name != owner { continue }
+            terminate(mut fx, s.peers[i].id, "This seat was opened in another connection.", 4001, "Seat replaced")
+            let _ = s.peers.try_remove(i)
+            break
+        }
+    }
+    peer.session.side = .Some(move owner)
+    peer.session.helloBy = .None
+    peer.session.ip = .None
+    e.connected = e.connected | (e.side + 1)
+    advance_room(mut s, mut fx, e)
+    change(mut s, mut fx, e, CONNECT, e.side)
+    fx.broadcast = true
+    true
+}
+
+priv fn receive_peer(mut s: Server, mut fx: Changes, mut e: Turn, mut peer: Peer, event: SocketEvent) -> bool {
+    let prev = peer.session.refillAt
+    let at = std.num.max(e.now, prev)
+    let credit = (peer.session.credit + (at - prev).to_f64() * 8.0 / 1000.0).min(10.0)
+    peer.session.refillAt = at
+    peer.session.credit = credit - 1.0
+    let reason = "Online protocol error"
+    if credit < 1.0 {
+        terminate(mut fx, peer.id, "Too many messages. Reconnect to continue.", 1008, reason)
+    } else if event.action == "binary" {
+        terminate(mut fx, peer.id, "Only JSON text messages are supported.", 1003, reason)
+    } else if event.action == "oversize" {
+        terminate(mut fx, peer.id, "Message is too large.", 1009, reason)
+    } else if peer.session.side is .None {
+        if event.value.is_empty() && event.digest.is_empty() {
+            terminate(mut fx, peer.id, "Expected a v1 hello message.", 1008, reason)
+        } else { return claim_seat(mut s, mut fx, mut e, mut peer, event.digest) }
+    } else {
+        e.value = event.value.clone()
+        if e.value.is_empty() { fx.error = "Expected a JSON message with a type." }
+        else { handle_message(mut s, mut fx, e, peer.session.ack) }
+        if fx.ack is .Some(seq) { peer.session.ack = seq }
+        if !fx.error.is_empty() { fx.packets.push(Packet { id: peer.id, text: problem_frame(fx.error, false) }) }
+        if !fx.reply.is_empty() { fx.packets.push(Packet { id: peer.id, text: fx.reply.clone() }) }
+        if fx.leave {
+            fx.packets.push(Packet { id: peer.id, close: true, code: 1000, reason: "Left room" })
+            e.connected = e.connected & (2 - e.side)
+            return false
+        }
+        return true
+    }
+    false
+}
+
+priv fn socket_event(mut s: Server, mut fx: Changes, mut e: Turn, event: SocketEvent) {
+    expire_pending(mut s, mut fx, mut e)
+    if !s.room.is_empty() { maintain(mut s, mut fx, e) }
+    if event.action == "create" {
+        if !room_id(event.value) || event.digest.len() != 64 || !lower_hex(event.digest) {
+            fx.status = 400
+            return
+        }
+        if !s.room.is_empty() && fx.close.is_empty() { fx.status = 409; return }
+        if !fx.close.is_empty() {
+            for peer in s.peers { terminate(mut fx, peer.id, "This room has expired.", 4004, "Room closed") }
+            fx.close = ""
+        }
+        s = Server { room: event.value.clone(), hashes: Hashes { white: event.digest.clone(), black: .None } }
+        change(mut s, mut fx, e, CONNECT, WHITE)
+        fx.status = 201
+        return
+    }
+    if s.room.is_empty() || !fx.close.is_empty() { return }
+    if event.action == "open" { admit(mut s, mut fx, event); return }
+    if event.action == "tick" || event.action == "alarm" {
+        if s.round.phase == PLAYING {
+            advance_room(mut s, mut fx, e)
+            if event.action == "tick" { fx.broadcast = true }
+        }
+        return
+    }
+    // Take the sender out while processing it. A replaced socket can no
+    // longer reach this branch, even if a close callback was already queued.
+    for i in 0..s.peers.len() {
+        if s.peers[i].id != event.id { continue }
+        let .Some(peer) = s.peers.try_remove(i) else { return }
+        if peer.session.side is .Some(owner) { e.side = seat_id(owner) - 1 }
+        if event.action != "disconnect" && receive_peer(mut s, mut fx, mut e, mut peer, event) {
+            fx.attachment = .Some(peer.session.clone())
+            s.peers.push(move peer)
+        } else if !fx.leave && peer.session.side is .Some(_) {
+            e.connected = e.connected & (2 - e.side)
+            advance_room(mut s, mut fx, e)
+            change(mut s, mut fx, e, DISCONNECT, e.side)
+            fx.broadcast = true
+        }
+        return
+    }
+}

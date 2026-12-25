@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import { instantiate } from './codec.js';
+import { instantiate } from '../scripts/inspect-engine.mjs';
 
 const module = new WebAssembly.Module(readFileSync(new URL('../target/chess3.wasm', import.meta.url)));
 const move = (r, op = 'move') => ({
@@ -75,4 +75,64 @@ test('reject corrupt clock, events, unit IDs and aggregate moving power before u
   }
   assert.throws(() => e.restore({ ...state, units }), /power/);
   assert.deepEqual(e.snapshot().state, state);
+});
+
+test('checkpoint validation rejects invalid occupancy, movement and clocks atomically', () => {
+  const e = start();
+  e.apply('White', move(4));
+  e.apply('White', move(3, 'queue'));
+  const { state } = e.snapshot();
+  for (const corrupt of [
+    s => { s.units[1].anchor = s.units[0].anchor; },
+    s => { s.units[18].route[0].q = s.units[18].goal.q = 5; },
+    s => { s.units[18].queued[0].to.r = -6; },
+    s => { s.units[18].queued[0].promotion = 'King'; },
+    s => { s.units[18].speed = 0; },
+    s => { s.units[18].piece.side = 'Unknown'; },
+    s => { s.units[18].x = 17; },
+    s => { s.last_progress = 2980; },
+    s => { s.now = s.simulated = 3020; s.last_progress = 3001; },
+    s => { s.now = s.simulated = 183000; },
+  ]) {
+    const invalid = structuredClone(state);
+    corrupt(invalid);
+    assert.throws(() => e.restore(invalid), /checkpoint/);
+    assert.deepEqual(e.snapshot().state, state);
+  }
+});
+
+test('v1 history includes the winning side and tile for a moving interception', () => {
+  const e = start();
+  const { state } = e.snapshot();
+  const tile = r => ({ q: 0, r });
+  function unit(kind, r) {
+    const side = r > 0 ? 'White' : 'Black';
+    const u = state.units.find(u => u.piece.kind === kind && u.piece.side === side);
+    return { ...u, anchor: tile(r), x: 0, y: r };
+  }
+  state.units = [unit('King', 5), unit('King', -5), unit('Queen', 2), unit('Rook', -2)].sort((a, b) => a.id - b.id);
+  e.restore(state);
+  for (const { piece, id, anchor } of state.units) {
+    if (piece.kind === 'King') continue;
+    const mv = { from: anchor, to: tile(-anchor.r), promotion: null };
+    assert.equal(e.apply(piece.side, { op: 'move', id, mv }), null);
+  }
+  e.wasm.step(e.game, e.log, 2500);
+  assert.deepEqual(e.snapshot().state.moves, ['White Queen beat Black Rook near f6']);
+});
+
+test('v1 queue failures stay private, expire, and reject malformed tuples atomically', () => {
+  const e = start();
+  const { state } = e.snapshot();
+  const white = [2220, 'White', { q: 0, r: 4 }], black = [2800, 'Black', { q: -1, r: 2 }];
+  state.queue_failures = [white, black];
+  e.restore(state);
+  const { views } = e.snapshot(state);
+  assert.deepEqual(views.White.queue_failures, [white]);
+  assert.deepEqual(views.Black.queue_failures, [black]);
+  for (const bad of [[white, white], [black, white], [[]], [[3100, 'White', white[2]]], [[2100, 'Blue', white[2]]]]) {
+    assert.throws(() => e.restore({ ...state, queue_failures: bad }), /checkpoint/);
+  }
+  e.wasm.step(e.game, e.log, 220);
+  assert.deepEqual(e.snapshot(state).state.queue_failures, [black]);
 });

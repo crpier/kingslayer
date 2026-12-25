@@ -2,8 +2,13 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import vm from 'node:vm';
+import * as codec from './codec.js';
+import { createInterface } from './interface.js';
 
-const html = readFileSync(new URL('./index.html', import.meta.url), 'utf8');
+const ui = new WebAssembly.Module(readFileSync(new URL('../target/interface.wasm', import.meta.url)));
+const module = new WebAssembly.Module(readFileSync(new URL('../target/chess3.wasm', import.meta.url)));
+globalThis.Path2D = class {};
+const html = readFileSync(new URL('../target/web/index.html', import.meta.url), 'utf8');
 const script = readFileSync(new URL('./online.js', import.meta.url), 'utf8');
 const room = '9a'.repeat(16);
 const origin = 'https://chess3-cea.pages.dev';
@@ -18,12 +23,15 @@ const state = (phase, extra = {}) => ({
 });
 
 let randomCalls = 0;
-function web({ url = `${origin}/`, storage = new Map(), legacy = new Map(), navigation = 'navigate', storageDenied = false, stageReady = true, status = 201 } = {}) {
+function web({ url = `${origin}/`, storage = new Map(), legacy = new Map(), navigation = 'navigate', storageDenied = false, stageReady = true, status = 201, deferWasm = false } = {}) {
   const requests = [], sockets = [], timers = new Map();
   let time = 0, nextTimer = 1, readyObserver;
   let boardAvailable = false, boardPresented = false;
   const doc = new EventTarget();
   const win = new EventTarget();
+  win.devicePixelRatio = 1;
+  win.matchMedia = () => ({ matches: false });
+  win.requestAnimationFrame = () => {};
   const event = (type, fields) => Object.assign(new Event(type, { cancelable: true }), fields);
   class Element extends EventTarget {
     attributes = new Map();
@@ -32,20 +40,39 @@ function web({ url = `${origin}/`, storage = new Map(), legacy = new Map(), navi
     textContent = '';
     value = '';
     dataset = {};
+    style = {};
+    clientWidth = 1000;
+    clientHeight = 640;
     constructor(id) { super(); this.id = id; }
+    set onclick(fn) { this.addEventListener('click', fn); this.listener = fn; }
+    get onclick() { return this.listener; }
+    querySelector() {
+      const noop = () => {};
+      const ctx = new Proxy({ canvas: {}, createLinearGradient: () => ({ addColorStop: noop }) },
+        { get: (obj, key) => obj[key] ?? noop });
+      return { getContext: () => ctx };
+    }
     toggleAttribute(name, on) { if (on) this.attributes.set(name, ''); else this.attributes.delete(name); }
-    setAttribute(name, value) { this.attributes.set(name, value); }
+    setAttribute(name, value) {
+      if (name === 'data-screen') this.dataset.screen = value;
+      this.attributes.set(name, value);
+    }
     removeAttribute(name) { this.attributes.delete(name); }
     focus() { doc.activeElement = this; doc.dispatchEvent(new Event('focusin')); }
+    select() { this.focus(); this.selected = this.value; }
     contains(node) { return node === this || (node?.id?.startsWith('online-') && node.id !== 'online-status'); }
     showModal() { this.opener = doc.activeElement; this.open = true; }
     close() { this.open = false; (this.opener || doc.body).focus(); }
   }
-  const elements = new Map([...html.matchAll(/\bid="(canvas|stage|fullscreen|interlude-detail|online(?:-[\w-]+)?)"/g)]
-    .map(([, id]) => [id, new Element(id)]));
+  const elements = new Map([...html.matchAll(/\bid="([\w-]+)"([^>]*)>/g)]
+    .map(([, id, attrs]) => [id, Object.assign(new Element(id), { hidden: /\bhidden\b/.test(attrs) })]));
   const el = (id = '') => elements.get(id ? `online-${id}` : 'online');
   doc.getElementById = id => elements.get(id);
   doc.body = new Element('body');
+  elements.get('room').querySelectorAll = () => [...elements.values()].filter(node =>
+    node.id.startsWith('online-') && node !== el('panel') && node !== el('status'));
+  elements.get('toolbar').clientHeight = 40;
+  elements.get('fullscreen').title = 'Enter fullscreen';
   doc.activeElement = doc.body;
   doc.hidden = false;
   doc.hasFocus = () => !doc.hidden;
@@ -68,13 +95,16 @@ function web({ url = `${origin}/`, storage = new Map(), legacy = new Map(), navi
     close(code = 1006) { this.readyState = 3; this.dispatchEvent(event('close', { code })); }
   }
   const location = new URL(url);
+  doc.baseURI = url;
   const navigator = { onLine: true };
+  const engine = codec.instantiate(module);
   const context = vm.createContext({
-    window: win, document: doc, location, navigator, URL, WebSocket: Socket, AbortController,
+    window: win, document: doc, location, navigator, URL, WebSocket: Socket, AbortController, TextDecoder,
     MutationObserver: class { constructor(cb) { readyObserver = cb; } observe() {} },
     history: { replaceState(_state, _unused, href) { location.href = href; } },
     crypto: { getRandomValues(bytes) { return bytes.fill(++randomCalls); } },
     Module: {
+      panels: createInterface(ui, engine, doc, win, { matches: false }),
       setBoardAvailable(value) { boardAvailable = value; if (!value) boardPresented = false; },
       presentBoard() { if (boardAvailable && stage.dataset.state === 'ready') boardPresented = true; },
     },
@@ -97,6 +127,8 @@ function web({ url = `${origin}/`, storage = new Map(), legacy = new Map(), navi
     clearTimeout(id) { timers.delete(id); },
   });
   vm.runInContext(script, context);
+  const start = () => context.Module.startOnline(engine);
+  if (!deferWasm) start();
   const gateway = context.ChessOnline;
   const drain = () => {
     const messages = [];
@@ -104,7 +136,7 @@ function web({ url = `${origin}/`, storage = new Map(), legacy = new Map(), navi
     return messages;
   };
   return {
-    requests, sockets, storage, el, doc, win, canvas, stage, location, gateway, drain, navigator,
+    requests, sockets, storage, el, doc, win, canvas, stage, location, gateway, drain, navigator, start,
     focusElsewhere: () => elements.get('fullscreen').focus(),
     boardReady() { stage.dataset.state = 'ready'; readyObserver(); },
     boardError(message) { elements.get('interlude-detail').textContent = message; stage.dataset.state = 'error'; readyObserver(); },
@@ -145,7 +177,7 @@ test('fresh page requires an explicit mode choice even after the stage is ready'
   assert.equal(app.el('title').textContent, 'KINGSLAYER');
   for (const id of ['panel', 'create', 'offline']) assert.equal(app.visible(id), true, id);
   for (const id of ['join', 'close', 'ready']) assert.equal(app.visible(id), false, id);
-  assert.equal(app.el('create-label').textContent, 'Play online');
+  assert.equal(app.el('create').textContent, 'Play online');
   assert.equal(app.escape(), true);
   app.goHash('');
   assert.equal(app.visible('panel'), true);
@@ -205,6 +237,27 @@ test('opening and closing online controls over an existing offline board never r
   assert.deepEqual(app.requests, []);
 });
 
+test('Copy link uses only the invite URL and selects it for manual copying when denied', async () => {
+  const app = web();
+  app.click('create');
+  await flush();
+  const [ws] = app.sockets;
+  ws.open();
+  ws.receive(state('lobby', { connected: flags(true, false), ready: flags() }));
+  let copied;
+  app.navigator.clipboard = { async writeText(value) { copied = value; } };
+  app.click('copy');
+  await flush();
+  assert.equal(copied, invite);
+  assert.equal(app.el('feedback').textContent, 'Invite copied.');
+  app.navigator.clipboard = { async writeText() { throw Error('denied'); } };
+  app.click('copy');
+  await flush();
+  assert.equal(app.el('invite').selected, invite);
+  assert.equal(app.doc.activeElement, app.el('invite'));
+  assert.match(app.el('feedback').textContent, /Link selected/);
+});
+
 test('one click creates a private White lobby, which stays up until play or leave, and reload restores its seat', async () => {
   const app = web();
   app.click('create');
@@ -257,6 +310,44 @@ test('a static-only deployment fails creation softly and can return to the same 
   assert.match(app.el('feedback').textContent, /unavailable/);
   app.click('close');
   assert.equal(app.doc.activeElement, app.canvas);
+});
+
+test('a late creation result cannot reclaim the tab after cancellation or timeout', async () => {
+  for (const action of ['cancel', 'timeout']) {
+    const app = web();
+    app.click('create');
+    const [{ signal, mode, cache, redirect }] = app.requests;
+    assert.deepEqual([mode, cache, redirect], ['same-origin', 'no-store', 'error']);
+    app.advance(11999);
+    assert.equal(signal.aborted, false);
+    if (action === 'cancel') app.click('offline');
+    else app.advance(1);
+    assert.equal(signal.aborted, true);
+    await flush();
+    assert.equal(app.sockets.length, 0);
+    assert.equal(app.storage.has(key), false);
+    assert.equal(app.location.hash, '');
+    if (action === 'timeout') assert.match(app.el('feedback').textContent, /unavailable/);
+    else assert.equal(app.boardAvailable, true);
+  }
+});
+
+test('page restoration redials once; network events are independent of the Online button', () => {
+  const { app, ws } = guest();
+  ws.receive(state('playing'));
+  app.win.dispatchEvent(new Event('pageshow'));
+  assert.equal(ws.sent.length, 1);
+  app.click();
+  assert.equal(app.visible('panel'), true);
+  app.click('close');
+  app.win.dispatchEvent(new Event('pagehide'));
+  app.win.dispatchEvent(new Event('online'));
+  app.visibility(false);
+  assert.equal(app.sockets.length, 1);
+  app.win.dispatchEvent(new Event('pageshow'));
+  assert.equal(app.sockets.length, 2);
+  app.win.dispatchEvent(new Event('pageshow'));
+  assert.equal(app.sockets.length, 2);
 });
 
 test('an invite does not claim Black until Join and never connects without saved credentials', () => {
@@ -321,6 +412,40 @@ test('a hashchange does not inherit the document reload type', () => {
   assert.equal(app.visible('join'), true);
 });
 
+test('a slow Wasm load never extends the lifetime of an opener copy or stale reload', () => {
+  for (const navigation of ['navigate', 'reload']) {
+    const storage = new Map([[key, JSON.stringify({ room, token: 'fe'.repeat(32) })]]);
+    const app = web({ url: invite, storage, navigation, deferWasm: true });
+    if (navigation === 'reload') {
+      app.goHash('');
+      app.goHash(`join=${room}`);
+    }
+    assert.equal(storage.has(key), false);
+    app.start();
+    assert.equal(app.sockets.length, 0);
+    assert.equal(app.visible('join'), true);
+  }
+});
+
+test('Black sees its own votes, opponent offers and the correct resignation outcome', () => {
+  const { app, ws } = guest();
+  ws.receive(state('lobby', { side: 'Black', ready: flags(false, true) }));
+  assert.equal(app.el('black').textContent, 'Black · You');
+  assert.equal(app.el('black-state').textContent, 'Ready');
+  assert.equal(app.el('ready').disabled, true);
+  assert.equal(app.visible('link'), false);
+  ws.receive(state('playing', { side: 'Black', pauseBy: 'Black' }));
+  app.click();
+  assert.equal(app.el('resume').textContent, 'Withdraw pause request');
+  app.click('resign');
+  assert.equal(app.el('title').textContent, 'Resign as Black?');
+  assert.match(app.el('detail').textContent, /^White wins/);
+  ws.receive(state('finished', { side: 'Black', rematch: flags(true) }));
+  app.click();
+  assert.equal(app.el('rematch').textContent, 'Accept rematch');
+  assert.equal(app.el('rematch').disabled, false);
+});
+
 test('backing out of a valid or invalid invite clears the hash without starting offline', () => {
   for (const [url, back] of [[invite, app => app.escape()], [`${origin}/#join=oops`, app => app.click('close')]]) {
     const app = web({ url });
@@ -332,6 +457,19 @@ test('backing out of a valid or invalid invite clears the hash without starting 
     assert.equal(app.sockets.length, 0);
     assert.deepEqual(app.drain(), [{ type: 'block', blocked: true }]);
   }
+});
+
+test('only an unchanged lowercase room fragment can be claimed', () => {
+  for (const hash of [room.toUpperCase(), `${room}a`, room.slice(1), `${room}&extra`]) {
+    const app = web({ url: `${origin}/#join=${hash}` });
+    assert.equal(app.visible('join'), false);
+    assert.equal(app.sockets.length, 0);
+  }
+  const app = web({ url: invite });
+  app.location.hash = `join=${'f'.repeat(32)}`;
+  app.click('join'); // The hashchange event has not arrived yet.
+  assert.equal(app.sockets.length, 0);
+  assert.equal(app.storage.has(key), false);
 });
 
 test('room controls follow votes and phase; sequenced commands and errors reach the game in order', () => {

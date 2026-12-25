@@ -292,8 +292,11 @@ priv fn guide(mut c: Canvas, mut t: Table) {
 }
 
 @export("ui_draw")
+pub fn canvas_draw(mut c: Canvas, mut t: Table, g: Game) -> u32 { draw(mut c, mut t, g) }
+
 pub fn draw(mut c: Canvas, mut t: Table, g: Game) -> u32 {
     c.count = 0
+    c.used = 0
     t.count = 0
     let l = t.layout
     if l.small != 0 {
@@ -323,6 +326,7 @@ pub fn draw(mut c: Canvas, mut t: Table, g: Game) -> u32 {
         let fade = if t.reduced == 0 { 1.0 - t.sheet_ms.to_f64() / 180.0 } else { 0.0 }
         if l.touch != 0 {
             c.count = 0
+            c.used = 0
             rect(mut c, 0.0, 0.0, l.w, l.h, 0.0, PANEL)
         } else {
             veil(mut c, 0.0, 0.0, l.w, l.h, INK, 0.42 - fade * 0.3)

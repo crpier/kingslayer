@@ -1,5 +1,4 @@
 Package {
     name: "chess"
-    toolchain: "0.0.22"
-    ffi: Ffi { symbols: ["game_size", "log_size", "new_game", "step", "command", "restore", "snapshot", "ui_*"] }
+    ffi: Ffi { symbols: ["game_size", "log_size", "new_game", "step", "command", "restore", "snapshot", "room_*", "ui_*"] }
 }

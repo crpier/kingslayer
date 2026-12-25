@@ -1,0 +1,215 @@
+namespace shell
+
+// Canvas 2D capabilities for the browser-only build. The engine has no
+// imports; the same Draw records are also rendered by native/paint.blood.
+extern service Graphics {
+    // Direct Canvas methods use the browser method name after canvas_call_.
+    fn save() = "canvas_call_save"
+    fn restore() = "canvas_call_restore"
+    fn translate(x: f64, y: f64) = "canvas_call_translate"
+    fn rotate(angle: f64) = "canvas_call_rotate"
+    fn scale(x: f64, y: f64) = "canvas_call_scale"
+    fn alpha(a: f64) = "canvas_alpha"
+    fn ink(rgb: u32) = "canvas_ink"
+    fn begin() = "canvas_call_beginPath"
+    fn close() = "canvas_call_closePath"
+    fn point(x: f64, y: f64) = "canvas_call_moveTo"
+    fn line(x: f64, y: f64) = "canvas_call_lineTo"
+    fn clip() = "canvas_call_clip"
+    fn rect(x: f64, y: f64, w: f64, h: f64, r: f64) = "canvas_call_roundRect"
+    fn arc(x: f64, y: f64, r: f64) = "canvas_arc"
+    fn fill() = "canvas_call_fill"
+    fn stroke(width: f64) = "canvas_stroke"
+    fn dash(a: f64, b: f64, offset: f64) = "canvas_dash"
+    fn box(x: f64, y: f64, w: f64, h: f64) = "canvas_call_fillRect"
+    fn border(x: f64, y: f64, w: f64, h: f64) = "canvas_call_strokeRect"
+    fn radial(x: f64, y: f64, r: f64) = "canvas_radial"
+    fn linear(w: f64) = "canvas_linear"
+    fn stop(pos: f64, rgb: u32, alpha: u32) = "canvas_stop"
+    fn gradient() = "canvas_gradient"
+    fn image(asset: u32, sx: f64, sy: f64, sw: f64, sh: f64, x: f64, y: f64, w: f64, h: f64) = "canvas_image"
+    fn path(svg: [u8], stroke: f64) = "canvas_path"
+    fn font(family: [u8], size: f64, weight: u32, align: u32, tracking: f64) = "canvas_font"
+    fn text(value: [u8], x: f64, y: f64, width: f64, stroke: f64) = "canvas_text"
+}
+
+struct Brushes {
+    commands: Vec<Paint> = [], nodes: Vec<Semantic> = []
+    progress: [f64; 32] = [0.0; 32], last: f64 = -1.0
+}
+
+fn stamp(p: Paint, progress: f64) needs { Graphics } {
+    let index = p.size.to_u32()
+    let col = index % 3
+    let x = col.to_f64() * 256.0
+    let y = (index / 3).to_f64() * 128.0
+    let width: f64 = if col == 2 { 512.0 } else { 256.0 }
+    let w = p.w.to_f64()
+    let h = p.h.to_f64()
+    Graphics.image(1, x, y, width, 128.0, 0.0, 0.0, w, h)
+    if progress <= 0.0 { return }
+    let edge = w * progress * 1.1
+    let path: [[f64; 2]; 10] = [
+        [0.0, 0.0], [0.08, 0.24], [0.02, 0.20], [0.07, 0.43], [0.0, 0.38],
+        [0.10, 0.69], [0.03, 0.63], [0.06, 0.85], [0.0, 0.82], [0.07, 1.0]
+    ]
+    Graphics.begin()
+    Graphics.point(0.0, 0.0)
+    for i in 0..path.len() { Graphics.line(edge - w * path[i][0], h * path[i][1]) }
+    Graphics.line(0.0, h)
+    Graphics.clip()
+    Graphics.image(1, x, y + 384.0, width, 128.0, 0.0, 0.0, w, h)
+}
+
+fn paint_panel(mut b: Brushes, now: f64, hot: u32, pressed: u32, reduced: bool) -> bool needs { Graphics } {
+    let step = if reduced { 1.0 } else if b.last < 0.0 { 0.0 } else { (now - b.last).max(0.0) / 180.0 }
+    let pending = false
+    let count = std.num.min(b.nodes.len(), b.progress.len())
+    for i in 0..count {
+        if !b.nodes[i].target || b.nodes[i].disabled { continue }
+        let bit = 1u32 << i.to_u32()
+        let active = (pressed & bit) != 0
+        let target: f64 = if active || (hot & bit) != 0 { 1.0 } else { 0.0 }
+        let value = b.progress[i]
+        b.progress[i] = if active { 1.0 } else { target.clamp(value-step, value+step) }
+        if b.progress[i] != target { pending = true }
+    }
+    b.last = if pending { now } else { -1.0 }
+    for i in 0..b.commands.len() {
+        let p = b.commands[i]
+        let progress: f64 = 0.0
+        if !p.hover.is_empty() {
+            for j in 0..count {
+                if b.nodes[j].action == p.hover { progress = b.progress[j]; break }
+            }
+        }
+        Graphics.save()
+        Graphics.translate(p.x.to_f64(), p.y.to_f64())
+        Graphics.ink(p.ink)
+        Graphics.alpha(p.alpha.to_f64())
+        let w = p.w.to_f64()
+        let h = p.h.to_f64()
+        let scale = p.scale.to_f64()
+        match p.op {
+            "label" => {
+                Graphics.font(p.font, p.size.to_f64(), p.weight, if p.center { 1 } else { 0 }, p.tracking.to_f64())
+                Graphics.scale(scale, 1.0)
+                Graphics.text(p.text, 0.0, 0.0, w / scale, p.stroke.to_f64())
+            },
+            "path" => {
+                Graphics.translate(progress * 4.0, 0.0)
+                Graphics.scale(scale, scale)
+                Graphics.path(p.text, p.stroke.to_f64())
+            },
+            "brush" => stamp(p, progress),
+            "box" => {
+                Graphics.box(0.0, 0.0, w, h)
+                Graphics.ink(0x647386)
+                Graphics.border(0.5, 0.5, w - 1.0, h - 1.0)
+            },
+            "rule" => {
+                Graphics.linear(w)
+                Graphics.stop(0.0, p.ink, 255)
+                Graphics.stop(1.0, p.ink, 0)
+                Graphics.gradient()
+                Graphics.box(0.0, 0.0, w, 1.0)
+            },
+            _ => {}
+        }
+        Graphics.restore()
+    }
+    pending
+}
+
+@repr(C)
+pub struct Draw {
+    op: u32, color: u32
+    x: f32, y: f32, w: f32, h: f32, size: f32
+    count: u32, geometry: [f32; 24]
+}
+
+fn polygon(d: Draw) needs { Graphics } {
+    Graphics.begin()
+    Graphics.point(d.geometry[8].to_f64(), d.geometry[9].to_f64())
+    for j in 1..d.count.to_u64() {
+        let k = 8 + j * 2
+        Graphics.line(d.geometry[k].to_f64(), d.geometry[k+1].to_f64())
+    }
+    Graphics.close()
+}
+
+fn sprite(d: Draw) needs { Graphics } {
+    let g = d.geometry
+    let x = g[4].to_f64()
+    let y = g[5].to_f64()
+    let transform = d.count != 0 || g[7] != 0.0 || g[6] != 1.0
+    if transform {
+        Graphics.save()
+        Graphics.translate(d.x.to_f64(), d.y.to_f64())
+        Graphics.rotate(g[7].to_f64())
+        Graphics.alpha(g[6].to_f64())
+        if d.count != 0 { polygon(d); Graphics.clip() }
+    } else {
+        x += d.x.to_f64()
+        y += d.y.to_f64()
+    }
+    Graphics.image(if d.op == 20 { 1 } else { 0 }, g[0].to_f64(), g[1].to_f64(),
+        g[2].to_f64(), g[3].to_f64(), x, y, d.w.to_f64(), d.h.to_f64())
+    if transform { Graphics.restore() }
+}
+
+fn glow(d: Draw) needs { Graphics } {
+    let g = d.geometry
+    let x = d.x.to_f64()
+    let y = d.y.to_f64()
+    let r = d.w.to_f64()
+    Graphics.radial(x, y, r)
+    if d.count != 0 {
+        Graphics.stop(0.0, d.color, g[0].to_u32())
+        Graphics.stop(g[1].to_f64(), g[2].to_u32(), g[3].to_u32())
+        Graphics.stop(1.0, g[4].to_u32(), 0)
+    } else {
+        Graphics.stop(0.0, d.color, 255)
+        Graphics.stop(1.0, d.color, 0)
+    }
+    Graphics.alpha(d.size.to_f64())
+    Graphics.gradient()
+    Graphics.box(x-r, y-r, 2.0*r, 2.0*r)
+    Graphics.alpha(1.0)
+}
+
+fn board(items: [Draw], text: [u8]) needs { Graphics } {
+    let cursor: u64 = 0
+    for i in 0..items.len() {
+        let d = items[i]
+        let op = d.op
+        if op == 8 { continue }
+        if op == 4 || op == 20 || op == 21 { sprite(d); continue }
+        if op == 7 { glow(d); continue }
+        let x = d.x.to_f64()
+        let y = d.y.to_f64()
+        let w = d.w.to_f64()
+        let h = d.h.to_f64()
+        let size = d.size.to_f64()
+        Graphics.ink(d.color)
+        if op == 9 {
+            Graphics.alpha(size)
+            Graphics.box(x, y, w, h)
+            Graphics.alpha(1.0)
+        } else if op >= 10 {
+            let family = if op >= 16 { "Plex" } else if op >= 13 { "Liberation" } else { "Adwaita" }
+            Graphics.font(family, size, 400, (op - 10) % 3, 0.0)
+            let end = cursor + d.count.to_u64()
+            Graphics.text(text[cursor..end], x, y, w, 0.0)
+            cursor = end + 1
+        } else {
+            if op == 2 { polygon(d) } else { Graphics.begin() }
+            if op == 1 { Graphics.rect(x, y, w, h, size) }
+            if op == 3 { Graphics.arc(x, y, w) }
+            if op == 5 || op == 6 { Graphics.point(x, y); Graphics.line(w, h) }
+            if op == 6 { Graphics.dash(d.geometry[0].to_f64(), d.geometry[1].to_f64(), d.geometry[2].to_f64()) }
+            if size > 0.0 && op != 1 { Graphics.stroke(size) } else { Graphics.fill() }
+            if op == 6 { Graphics.dash(0.0, 0.0, 0.0) }
+        }
+    }
+}

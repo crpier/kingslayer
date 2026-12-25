@@ -1,0 +1,161 @@
+namespace desktop
+
+@derive(Copy) struct Window {
+    width: i32 = 1280, height: i32 = 900
+    focused: u32 = 0, shift: bool = false, repaint: bool = true, capture: bool = false
+    protocol: u64, close: u64
+}
+
+// Read each XEvent union member only under its corresponding Xlib tag.
+fn events(display: u64, mut win: Window, mut table: chess.Table, mut game: chess.Game) -> bool needs { X, std.Unsafe } {
+    let data = [0.0f64; 14]
+    let e = Event { pad: [0; 24] }
+    while X.pending(display) > 0 {
+        let _ = X.next(display, mut e)
+        match e.kind {
+            CLIENT_MESSAGE => {
+                if e.message.atom == win.protocol && e.message.format == 32 && e.message.data[0] == win.close { return false }
+            },
+            EXPOSE => { win.repaint = true },
+            CONFIGURE => {
+                win.width = e.configure.width
+                win.height = e.configure.height
+                win.repaint = true
+            },
+            FOCUS_IN | FOCUS_OUT => {
+                win.focused = if e.kind == FOCUS_IN { 1 } else { 0 }
+                win.shift = false
+            },
+            KEY_DOWN | KEY_UP => {
+                let sym = X.keysym(e, 0)
+                if sym == 0xffe1 || sym == 0xffe2 { win.shift = e.kind == KEY_DOWN }
+                if win.focused == 0 || e.kind == KEY_UP { continue }
+                if sym == 113 { return false } // Q
+                if sym == 0xffc7 { win.capture = true } // F10
+                let shift: u32 = if win.shift || (e.input.state & 1) != 0 { 1 } else { 0 }
+                let _ = chess.key(mut table, mut game, mut data, keycode(sym), shift)
+            },
+            LEAVE => { let _ = chess.pointer(mut table, mut game, mut data, 0, 0.0, 0.0, -1000.0, -1000.0) },
+            MOTION | BUTTON => {
+                let x = e.input.x.to_f64()
+                let y = e.input.y.to_f64()
+                let button = 0u32
+                if e.kind == BUTTON {
+                    if win.focused == 0 { continue }
+                    button = match e.input.button { 1 => 1, 3 => 2, _ => continue }
+                }
+                let _ = chess.pointer(mut table, mut game, mut data, button, x, y, x, y)
+            },
+            _ => {}
+        }
+    }
+    true
+}
+
+fn save(back: Surface, dir: str, number: u64) -> bool needs { Cairo } {
+    let digits = "$number"
+    while digits.len() < 4 { digits = "0$digits" }
+    provide { std.mem.Arena } {
+        let path = std.ffi.CStr.from_str("$dir/frame-$digits.png") ?? { return false }
+        Cairo.capture(back, path) == 0
+    }
+}
+
+fn play(display: u64, mut art: Art, dir: str, reduced: bool) -> u8 needs { X, Cairo, std.Unsafe, std.sys.Clock, std.sys.Stdio } {
+    let win = Window { protocol: X.atom(display, c"WM_PROTOCOLS", 0), close: X.atom(display, c"WM_DELETE_WINDOW", 0) }
+    let id = X.window(display, X.root(display), 0, 0, win.width.to_u32(), win.height.to_u32(), 0, 0, 0)
+    let _ = X.title(display, id, c"KINGSLAYER")
+    let _ = X.select(display, id, EVENT_MASK)
+    let _ = X.protocols(display, id, [win.close], 1)
+    let _ = X.map_window(display, id)
+    let screen = Cairo.screen(display, id, X.visual(display, X.screen(display)), win.width, win.height)
+    defer { Cairo.release(screen) }
+    let back = Surface {}
+    defer { if back.ptr != 0 { Cairo.release(back) } }
+    let frames = [chess.Canvas {}, chess.Canvas {}]
+    let index = 0u64
+    let number = 0u64
+    let game = chess.Game {}
+    let log = chess.Log {}
+    let table = chess.Table { native: 1, reduced: if reduced { 1 } else { 0 } }
+    chess.new_game(mut game)
+    let last = std.sys.Clock.now() / 1000000
+    while true {
+        let start = std.sys.Clock.now() / 1000000
+        chess.frame(mut table, mut game, mut log, win.width.to_f64(), win.height.to_f64(), 0, win.focused, 0,
+            (start-last).to_f64().min(100.0))
+        last = start
+        if !events(display, mut win, mut table, mut game) { break }
+        chess.frame(mut table, mut game, mut log, win.width.to_f64(), win.height.to_f64(), 0, win.focused, 0, 0.0)
+        let _ = chess.draw(mut frames[index], mut table, game)
+        if win.repaint || chess.changed(frames[index], frames[1-index]) != 0 {
+            if win.repaint {
+                Cairo.resize(screen, win.width, win.height)
+                if back.ptr != 0 { Cairo.release(back) }
+                back = Cairo.image(RGB24, win.width, win.height)
+                if Cairo.status(back) != 0 || Cairo.status(screen) != 0 {
+                    std.sys.Stdio.eprintln("Cannot create the drawing surfaces.")
+                    return 1
+                }
+                win.repaint = false
+            }
+            let pen = Cairo.create(back)
+            paint(pen, mut art, win.width, win.height, frames[index])
+            Cairo.destroy(pen)
+            let output = Cairo.create(screen)
+            Cairo.source_image(output, back, 0.0, 0.0)
+            Cairo.paint(output)
+            Cairo.destroy(output)
+            Cairo.flush(screen)
+            let _ = X.flush(display)
+            index = 1 - index
+        }
+        if win.capture && !dir.is_empty() {
+            number += 1
+            if !save(back, dir, number) { std.sys.Stdio.eprintln("Could not save frame") }
+        }
+        win.capture = false
+        let elapsed = std.sys.Clock.now() / 1000000 - start
+        if elapsed < 16 { std.sys.Clock.sleep(std.time.millis(16 - elapsed.to_i64())) }
+    }
+    0
+}
+
+fn run() -> u8 needs { X, Cairo, std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    let display = X.open(0)
+    if display == 0 { std.sys.Stdio.eprintln("An X11 or Xwayland display is required."); return 1 }
+    defer { let _ = X.close(display) }
+    let art = Art { scenery: Cairo.png(c"assets/kingslayer/scenery.png"),
+        pieces: Cairo.png(c"assets/kingslayer/pieces.png"), buttons: Cairo.png(c"assets/kingslayer/buttons.png") }
+    defer { Cairo.release(art.scenery); Cairo.release(art.pieces); Cairo.release(art.buttons) }
+    let error = "Cannot load assets. Run the game from the project root."
+    let library = [0u64]
+    if Cairo.status(art.scenery) != 0 || Cairo.status(art.pieces) != 0 ||
+        Cairo.status(art.buttons) != 0 || Cairo.init_fonts(mut library) != 0 {
+        std.sys.Stdio.eprintln(error)
+        return 1
+    }
+    let faces = [0u64; 3]
+    defer {
+        for i in 0..3 { if art.fonts[i] != 0 { Cairo.drop_font(art.fonts[i]) } }
+        Cairo.reset_cache()
+        for i in 0..3 { if faces[i] != 0 { let _ = Cairo.close_face(faces[i]) } }
+        let _ = Cairo.close_fonts(library[0])
+    }
+    let paths = [c"assets/fonts/AdwaitaSans-Regular.ttf", c"assets/fonts/LiberationSerif-Bold.ttf",
+        c"assets/fonts/IBMPlexMono-Medium.ttf"]
+    for i in 0..paths.len() {
+        if Cairo.open_face(library[0], paths[i], 0, mut faces[i..i+1]) != 0 { std.sys.Stdio.eprintln(error); return 1 }
+        art.fonts[i] = Cairo.font_face(faces[i], 0)
+        if Cairo.font_status(art.fonts[i]) != 0 { std.sys.Stdio.eprintln(error); return 1 }
+    }
+    let args = std.os.args()
+    let dir = if args.len() >= 2 && args[0] == "--capture-dir" { args[1].clone() } else { "" }
+    play(display, mut art, dir, std.sys.Env.var("KINGSLAYER_REDUCED_MOTION") is .Some(_))
+}
+
+pub fn main() -> u8 {
+    provide { X, Cairo, std.Unsafe, std.sys.Host } {
+        run()
+    }
+}

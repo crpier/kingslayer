@@ -1,5 +1,57 @@
 namespace chess
 
+// One transfer buffer serves both backgrounds. The first half contains
+// the original image, the second the last sample, independent of Wasm growth.
+@repr(C) @derive(Copy)
+pub struct Layer {
+    width: u32 = 0, height: u32 = 0, title: u32 = 0, seconds: f64 = -1.0
+}
+
+priv fn layer_width(coarse: bool, title: bool) -> u32 {
+    if title { if coarse { 1024 } else { 1408 } } else if coarse { 640 } else { 896 }
+}
+
+@export("ui_layer_bytes")
+pub fn layer_bytes(coarse: bool) -> u32 {
+    let w = layer_width(coarse, true)
+    w * (w * 9 / 16) * 8
+}
+
+// -1 static asset, 0 reuse, 1 resample, 2 upload the source and resample.
+priv fn sample_layer(mut layer: Layer, coarse: bool, title: u32, seconds: f64) -> i32 {
+    let w = layer_width(coarse, title != 0)
+    let upload = layer.width != w || layer.title != title
+    if !upload && seconds == layer.seconds { return 0 }
+    layer = Layer { width: w, height: w * 9 / 16, title, seconds }
+    if upload { 2 } else { 1 }
+}
+
+@export("ui_layer")
+pub fn prepare_layer(mut b: Browser, display: Canvas, mut out: [f64], coarse: bool, title: u32,
+    now: f64, visible: bool, loaded: bool, reduced: bool) -> i32 {
+    let seconds = 0.0
+    if title != 0 {
+        if reduced || !visible { return -1 }
+        if !loaded { return 0 }
+        seconds = (now / 40.0).floor() / 25.0
+    } else {
+        if display.count == 0 || display.items[0].op != SCENERY { return -1 }
+        seconds = display.items[0].size.to_f64()
+    }
+    let op = sample_layer(mut b.layer, coarse, title, seconds)
+    out[0] = b.layer.width.to_f64()
+    out[1] = b.layer.height.to_f64()
+    out[2] = out[0] / 1600.0
+    op
+}
+
+@export("ui_sample")
+pub fn sample(b: Browser, mut display: Canvas, mut pixels: [u32]) -> u32 {
+    let layer = b.layer
+    warp(mut pixels, layer.width, layer.height, layer.seconds, layer.title)
+    if layer.title != 0 { title_lights(mut display, layer.seconds) } else { 0 }
+}
+
 // A cycle in turns. The cubic has a continuous slope at the joins and
 // needs no host math imports in the shared browser/Worker module.
 priv fn wave(turns: f64) -> f64 {
@@ -41,6 +93,10 @@ priv fn mix_pixels(a: u32, b: u32, weight: u32) -> u32 {
 // Warp only the artwork, on a coarse displacement grid. Both hosts keep
 // the source in the first half of the slice and reuse the output half.
 @export("ui_flow")
+pub fn canvas_flow(mut pixels: [u32], width: u32, height: u32, seconds: f64, title: u32) {
+    warp(mut pixels, width, height, seconds, title)
+}
+
 pub fn warp(mut pixels: [u32], width: u32, height: u32, seconds: f64, title: u32) {
     let w = width.to_u64()
     let h = height.to_u64()

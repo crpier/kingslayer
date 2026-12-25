@@ -20,6 +20,7 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 bash scripts/build-native.sh
+PATH="$PATH:$HOME/.blood/bin" blood test native/x11_tests.blood --release
 cc -std=c11 -Wall -Wextra -Werror -O2 scripts/native-input-test.c -lX11 -lm -o "$run/native-input-test"
 number=""
 for candidate in $(seq 93 119); do

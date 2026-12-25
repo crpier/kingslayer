@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-cd "$(dirname "$0")/../engine"
+cd "$(dirname "$0")/.."
 export PATH="$PATH:$HOME/.blood/bin"
 command -v blood >/dev/null || { echo 'Install Anomaly Blood 0.0.22 (blood-lang.org)' >&2; exit 2; }
 # Blood uses LLVM ThinLTO. The linker must understand the installed Clang's
@@ -15,5 +15,15 @@ if [[ -z ${BLOOD_WASM_LD:-} ]] && ! command -v wasm-ld >/dev/null; then
     exit 2
   fi
 fi
-mkdir -p ../target
-blood build chess --release --emit cdylib --target wasm32-unknown-unknown -o ../target/chess3.wasm
+mkdir -p target
+case "${1:-engine}" in
+  engine) cd engine; package=chess; out=chess3 ;;
+  interface)
+    cd interface
+    blood pkg fetch --frozen
+    package=interface
+    out=interface
+    ;;
+  *) exit 2 ;;
+esac
+blood build "$package" --release --emit cdylib --target wasm32-unknown-unknown -o "../target/$out.wasm"

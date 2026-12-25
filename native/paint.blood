@@ -1,0 +1,162 @@
+namespace desktop
+
+const RGB24: i32 = 1
+const PI: f64 = 3.141592653589793
+const WIDTH: i32 = 896
+const HEIGHT: i32 = 504
+const AREA: u64 = (WIDTH * HEIGHT).to_u64()
+
+struct Art {
+    scenery: Surface, pieces: Surface, buttons: Surface
+    fonts: [u64; 3] = [0; 3]
+    pixels: Vec<u32> = []
+    previous: f64 = -1.0
+}
+
+fn image(c: Context, src: Surface, w: f64, h: f64, sx: f64, sy: f64, sw: f64, sh: f64, alpha: f64) needs { Cairo } {
+    Cairo.save(c)
+    Cairo.rect(c, 0.0, 0.0, w, h)
+    Cairo.clip(c)
+    Cairo.scale(c, w / sw, h / sh)
+    Cairo.source_image(c, src, -sx, -sy)
+    Cairo.filter(Cairo.source(c), 1)
+    Cairo.alpha(c, alpha)
+    Cairo.restore(c)
+}
+
+fn backdrop(c: Context, src: Surface, w: f64, h: f64) needs { Cairo } {
+    let crop = [0.0f64; 4]
+    chess.crop(mut crop, Cairo.width(src).to_f64(), Cairo.height(src).to_f64(), w, h)
+    image(c, src, w, h, crop[0], crop[1], crop[2], crop[3], 1.0)
+}
+
+// Each temporary surface borrows a fixed-size half of the same pixel vector.
+// Drop all Cairo references before Blood can write to or release that memory.
+fn background(c: Context, mut art: Art, w: f64, h: f64, canvas: chess.Canvas) needs { Cairo } {
+    if canvas.count == 0 || canvas.items[0].op != 8 { backdrop(c, art.scenery, w, h); return }
+    if art.pixels.is_empty() {
+        art.pixels = Vec.filled(AREA * 2, 0u32)
+        let src = Cairo.pixels(mut art.pixels[..AREA], RGB24, WIDTH, HEIGHT, WIDTH * 4)
+        let pen = Cairo.create(src)
+        image(pen, art.scenery, WIDTH.to_f64(), HEIGHT.to_f64(),
+            0.0, 0.0, Cairo.width(art.scenery).to_f64(), Cairo.height(art.scenery).to_f64(), 1.0)
+        Cairo.destroy(pen)
+        Cairo.release(src)
+    }
+    let seconds = canvas.items[0].size.to_f64()
+    if seconds != art.previous {
+        chess.warp(mut art.pixels, WIDTH.to_u32(), HEIGHT.to_u32(), seconds, 0)
+        art.previous = seconds
+    }
+    let smoke = Cairo.pixels(mut art.pixels[AREA..], RGB24, WIDTH, HEIGHT, WIDTH * 4)
+    backdrop(c, smoke, w, h)
+    Cairo.release(smoke)
+}
+
+fn polygon(c: Context, d: chess.Draw) needs { Cairo } {
+    for j in 0..d.count.to_u64() {
+        let k = 8 + j * 2
+        Cairo.line(c, d.geometry[k].to_f64(), d.geometry[k+1].to_f64())
+    }
+    Cairo.close(c)
+}
+
+fn channel(rgb: u32, shift: u32) -> f64 { ((rgb >> shift) & 255).to_f64() / 255.0 }
+
+fn stop(p: Pattern, at: f64, rgb: u32, alpha: f64) needs { Cairo } {
+    Cairo.stop(p, at, channel(rgb, 16), channel(rgb, 8), channel(rgb, 0), alpha)
+}
+
+fn glow(c: Context, d: chess.Draw, x: f64, y: f64, w: f64, alpha: f64) needs { Cairo } {
+    let p = Cairo.radial(x, y, 0.0, x, y, w)
+    let g = d.geometry
+    if d.count != 0 {
+        stop(p, 0.0, d.color, alpha * g[0].to_f64() / 255.0)
+        stop(p, g[1].to_f64(), g[2].to_u32(), alpha * g[3].to_f64() / 255.0)
+        stop(p, 1.0, g[4].to_u32(), 0.0)
+    } else {
+        stop(p, 0.0, d.color, alpha)
+        stop(p, 1.0, d.color, 0.0)
+    }
+    Cairo.gradient(c, p)
+    Cairo.rect(c, x-w, y-w, 2.0*w, 2.0*w)
+    Cairo.fill(c)
+    Cairo.drop_pattern(p)
+}
+
+fn label(c: Context, text: [u8], font: u64, d: chess.Draw) needs { Cairo } {
+    // The engine includes a trailing NUL for Cairo after each UTF-8 label.
+    if text.is_empty() || text[text.len()-1] != 0 { return }
+    let ext = Extents {}
+    let size = d.size.to_f64()
+    Cairo.save(c)
+    Cairo.font(c, font)
+    Cairo.size(c, size)
+    Cairo.measure(c, text, mut ext)
+    Cairo.translate(c, d.x.to_f64(), d.y.to_f64())
+    let width = d.w.to_f64()
+    if ext.advance > width && width > 0.0 { Cairo.scale(c, width / ext.advance, 1.0) }
+    Cairo.point(c, -ext.advance * ((d.op-10) % 3).to_f64() / 2.0, size * 0.34)
+    Cairo.text(c, text)
+    Cairo.restore(c)
+}
+
+fn paint(c: Context, mut art: Art, w: i32, h: i32, canvas: chess.Canvas) needs { Cairo } {
+    background(c, mut art, w.to_f64(), h.to_f64(), canvas)
+    Cairo.join(c, 1)
+    let cursor = 0u64
+    for i in 0..canvas.count.to_u64() {
+        let d = canvas.items[i]
+        let x = d.x.to_f64()
+        let y = d.y.to_f64()
+        let width = d.w.to_f64()
+        let height = d.h.to_f64()
+        let r = d.size.to_f64()
+        let g = d.geometry
+        let rgb = d.color
+        Cairo.ink(c, channel(rgb, 16), channel(rgb, 8), channel(rgb, 0), if d.op == 9 { r } else { 1.0 })
+        Cairo.begin(c)
+        match d.op {
+            1 => {
+                Cairo.arc(c, x+width-r, y+r, r, -PI/2.0, 0.0)
+                Cairo.arc(c, x+width-r, y+height-r, r, 0.0, PI/2.0)
+                Cairo.arc(c, x+r, y+height-r, r, PI/2.0, PI)
+                Cairo.arc(c, x+r, y+r, r, PI, 1.5*PI)
+                Cairo.close(c)
+            },
+            2 => polygon(c, d),
+            3 => Cairo.arc(c, x, y, width, 0.0, 2.0*PI),
+            4 | 20 | 21 => {
+                Cairo.save(c)
+                Cairo.translate(c, x, y)
+                Cairo.rotate(c, g[7].to_f64())
+                if d.count != 0 { polygon(c, d); Cairo.clip(c) }
+                Cairo.translate(c, g[4].to_f64(), g[5].to_f64())
+                image(c, if d.op == 20 { art.buttons } else { art.pieces }, width, height,
+                    g[0].to_f64(), g[1].to_f64(), g[2].to_f64(), g[3].to_f64(), g[6].to_f64())
+                Cairo.restore(c)
+                continue
+            },
+            5 | 6 => {
+                Cairo.point(c, x, y)
+                Cairo.line(c, width, height)
+                if d.op == 6 { Cairo.dash(c, [g[0].to_f64(), g[1].to_f64()], 2, g[2].to_f64()) }
+            },
+            7 => { glow(c, d, x, y, width, r); continue },
+            8 => continue,
+            9 => Cairo.rect(c, x, y, width, height),
+            _ => {
+                let font: u64 = if d.op >= 16 { 2 } else if d.op >= 13 { 1 } else { 0 }
+                let end = cursor + d.count.to_u64() + 1
+                label(c, canvas.text[cursor..end], art.fonts[font], d)
+                cursor = end
+                continue
+            }
+        }
+        if r > 0.0 && d.op != 1 && d.op != 9 {
+            Cairo.line_width(c, r)
+            Cairo.stroke(c)
+            if d.op == 6 { Cairo.dash(c, [0.0], 0, 0.0) }
+        } else { Cairo.fill(c) }
+    }
+}

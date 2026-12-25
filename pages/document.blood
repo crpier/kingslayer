@@ -1,0 +1,163 @@
+namespace pages
+
+// Static output keeps the loader, error recovery and missing-page link
+// usable even when the network fails before either Wasm module starts.
+const TITLE: str = "KINGSLAYER"
+const PAPER: str = "#fff5e9"
+const INK: str = "#080b10"
+const EDGE: str = "#647386"
+const DARK: str = "#09080a"
+const ACCENT: str = "#ff4258"
+const CROWN: str = "M1 7l10 8 5-12 5 12 10-8-5 15H6zm6 17h18v3H7z"
+
+// Only compile-time site definitions enter the document. Runtime text
+// (including remote error messages) always uses DOM textContent.
+struct Page { html: std.text.Builder = std.text.Builder.new() }
+
+fn Page.line(mut p: Page, text: str) { p.html.push_line(text) }
+
+fn Page.rule(mut p: Page, selector: str, properties: str) {
+    p.line("    $selector { $properties }")
+}
+
+fn Page.element(mut p: Page, tag: str, id: str, attrs: str, text: str) {
+    let extra = if attrs.is_empty() { "" } else { " $attrs" }
+    p.line("<$tag id=\"$id\"$extra>$text</$tag>")
+}
+
+fn Page.button(mut p: Page, action: str) {
+    p.element("button", "online-$action", "hidden", "")
+}
+
+fn head(missing: bool) -> Page {
+    let p = Page {}
+    let title = if missing { "Page not found · $TITLE" } else { TITLE }
+    let theme = if missing { DARK } else { INK }
+    let icon = if missing { "data:," } else {
+        "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath fill='%23ef213b' d='$CROWN'/%3E%3C/svg%3E"
+    }
+    p.line("<!doctype html>")
+    p.line("<html lang=\"en\"><head>")
+    p.line("<meta charset=\"utf-8\">")
+    p.line("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1, viewport-fit=cover\">")
+    p.line("<meta name=\"theme-color\" content=\"$theme\">")
+    p.line("<title>$title</title>")
+    p.line("<link rel=\"icon\" href=\"$icon\">")
+    if !missing { p.line("<link rel=\"preload\" href=\"title.webp\" as=\"image\">") }
+    p.line("<style>")
+    p.rule(":root", "color-scheme: dark; font-family: monospace; background: $theme; color: $PAPER;")
+    p.rule("*, *::before, *::after", "box-sizing: border-box;")
+    p.rule("body", "margin: 0;")
+    p
+}
+
+fn Page.body(mut p: Page) { p.line("</style></head><body>") }
+
+fn Page.finish(move p: Page) -> str {
+    p.line("</body></html>")
+    p.html.finish()
+}
+
+fn toolbar(mut p: Page) {
+    p.line("<header class=\"surface\" id=\"toolbar\">")
+    p.line("<canvas aria-hidden=\"true\"></canvas>")
+    p.line("<h1>$TITLE</h1>")
+    p.element("span", "status", "role=\"status\" data-state=\"loading\"", "Loading game…")
+    p.element("span", "online-status", "role=\"status\" hidden", "")
+    p.element("button", "online", "aria-haspopup=\"dialog\" aria-controls=\"online-panel\" aria-expanded=\"false\" hidden", "Online")
+    p.element("button", "fullscreen", "aria-label=\"Enter fullscreen\" title=\"Enter fullscreen\"", "")
+    p.line("</header>")
+}
+
+fn stage(mut p: Page) {
+    p.line("<main id=\"stage\" aria-label=\"$TITLE game\" data-state=\"loading\">")
+    let help = "Game board. Tap or click a piece, then a destination. Keyboard: H opens rules; P toggles pause."
+    p.element("canvas", "canvas", "width=\"1280\" height=\"900\" tabindex=\"0\" inert aria-label=\"$help\"", "")
+    p.line("<section id=\"interlude\">")
+    p.element("h2", "interlude-title", "", "Opening the board")
+    p.element("p", "interlude-detail", "", "Setting out the pieces…")
+    p.element("button", "retry", "hidden", "Reload game")
+    p.line("<noscript>Enable JavaScript to play $TITLE.</noscript>")
+    p.line("</section></main>")
+}
+
+fn dialog(mut p: Page) {
+    p.line("<dialog id=\"online-panel\" aria-labelledby=\"online-title\" aria-describedby=\"online-detail\">")
+    p.line("<div class=\"title-scene\" aria-hidden=\"true\"></div>")
+    p.line("<div id=\"room\" class=\"surface\">")
+    p.line("<canvas aria-hidden=\"true\"></canvas>")
+    p.element("span", "online-eyebrow-label", "hidden", "")
+    p.element("h2", "online-title", "tabindex=\"-1\" hidden", "")
+    p.element("p", "online-detail", "hidden", "")
+    for seat in ["white", "black"] {
+        p.element("span", "online-$seat", "hidden", "")
+        p.element("span", "online-$seat-state", "hidden", "")
+    }
+    p.element("label", "online-link", "for=\"online-invite\" hidden", "")
+    p.line("<input id=\"online-invite\" type=\"url\" readonly spellcheck=\"false\" hidden>")
+    p.button("copy")
+    p.element("p", "online-feedback", "role=\"status\" hidden", "")
+    // DOM order determines keyboard traversal, independently of layout.
+    for action in ["offline", "create", "join", "ready", "pause", "resume", "rematch",
+        "retry", "resign", "leave", "confirm", "close"] { p.button(action) }
+    p.element("p", "online-board-status", "role=\"status\" hidden", "")
+    p.button("reload")
+    p.element("span", "online-credit", "hidden", "")
+    p.line("</div></dialog>")
+}
+
+fn game(host: str) -> str {
+    let p = head(false)
+    board_style(mut p)
+    surface_style(mut p)
+    scene_style(mut p)
+    p.body()
+    // Let the browser preload and decode the two independent groups in
+    // parallel. Opening an invite never waits for the board sprites.
+    for asset in ["buttons", "pieces", "scenery", "title"] {
+        let ext = if asset == "title" { "webp" } else { "png" }
+        p.line("<img id=\"asset-$asset\" src=\"$asset.$ext\" hidden alt=\"\" decoding=\"async\">")
+    }
+    toolbar(mut p)
+    stage(mut p)
+    dialog(mut p)
+    // Install the loader's retry handler with the page itself. There must
+    // be no external dependency before a download failure can be reported.
+    p.line("<script>")
+    p.line(host)
+    p.line("</script>")
+    p.line("<script src=\"online.js\"></script>")
+    p.line("<script type=\"module\" src=\"chess3.js\" onerror=\"Module.fail('Could not load the game. Reload to retry.')\"></script>")
+    p.finish()
+}
+
+fn missing() -> str {
+    let p = head(true)
+    missing_style(mut p)
+    p.body()
+    p.line("<main><div class=\"message\">")
+    p.line("<svg class=\"crest\" viewBox=\"0 0 36 40\" fill=\"none\" aria-hidden=\"true\" focusable=\"false\">")
+    p.line("<path d=\"M18 1.5 34 10.75v18.5L18 38.5 2 29.25v-18.5Z\" fill=\"#210c12\" stroke=\"currentColor\" stroke-width=\"1.25\"/>")
+    p.line("<path d=\"m18 4.5 13.4 7.75v15.5L18 35.5 4.6 27.75v-15.5Z\" stroke=\"currentColor\" stroke-width=\".5\" opacity=\".55\"/>")
+    p.line("<path d=\"m9 15.5 5.2 3.2L18 12l3.8 6.7 5.2-3.2-2.2 9.1H11.2Zm3.2 12h11.6\" stroke=\"currentColor\" stroke-width=\"1.25\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>")
+    p.line("<path d=\"m18 6.8 1.4 1.4L18 9.6l-1.4-1.4Z\" fill=\"currentColor\"/></svg>")
+    p.line("<p class=\"eyebrow\">$TITLE / 404</p>")
+    p.line("<h1>Page not found</h1>")
+    p.line("<p>There’s nothing at these coordinates.</p>")
+    p.line("<a href=\"/\"><span aria-hidden=\"true\">←</span> Return to $TITLE</a>")
+    p.line("</div></main>")
+    p.finish()
+}
+
+fn generate() needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let host = std.sys.Fs.read_text_os(std.path.OsPath.from_str("web/host.js"))?
+    std.sys.write_text("target/web/index.html", game(host))?
+    std.sys.write_text("target/web/404.html", missing())?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        generate() ?? { std.sys.Stdio.eprintln("Could not build target/web pages"); return 1 }
+        0
+    }
+}

@@ -1,0 +1,113 @@
+namespace shell
+
+// Skin the presented ui.web nodes with the same fonts, vectors and atlas
+// as the board. All positions are logical pixels, before device scaling.
+struct Paint {
+    op: str, x: f32, y: f32
+    w: f32 = 0.0, h: f32 = 0.0, ink: u32 = IVORY
+    text: str = "", font: str = "Plex", weight: u32 = 400, size: f32 = 0.0
+    center: bool = false, tracking: f32 = 0.0, scale: f32 = 1.0
+    stroke: f32 = 0.0, hover: str = "", alpha: f32 = 1.0
+}
+
+priv fn label(mut list: Vec<Paint>, text: str, x: f32, y: f32, width: f32, size: f32, ink: u32, center: bool) {
+    list.push(Paint { op: "label", text: text.clone(), x, y, w: width, size, ink, center })
+}
+
+priv fn icon(mut list: Vec<Paint>, path: str, x: f32, y: f32, scale: f32, ink: u32, stroke: f32) {
+    list.push(Paint { op: "path", text: path.clone(), x, y, scale, ink, stroke })
+}
+
+priv fn eyebrow(mut list: Vec<Paint>, item: Item, choosing: bool) {
+    let size = if choosing { item.h } else { 19.0 }
+    let gap: f32 = if choosing && !item.center { 14.0 } else { 10.0 }
+    let tracking = item.size * (if choosing { 0.24 } else { 0.15 })
+    let width = item.text.len().to_f32() * (item.size * 0.6 + tracking)
+    let x = if item.center { item.x + (item.w - size - gap - width) / 2.0 } else { item.x }
+    let y = item.y + item.h / 2.0
+    icon(mut list, "M1 7l10 8 5-12 5 12 10-8-5 15H6zm6 17h18v3H7z", x, y - size / 2.0,
+        size / 32.0, if choosing { 0xef394d } else { RED }, 0.0)
+    list.push(Paint { op: "label", text: item.text.clone(), x: x + size + gap, y,
+        w: (item.w - size - gap).max(1.0), size: item.size, ink: item.ink, tracking })
+    if choosing && !item.center {
+        let start = x + size + gap * 2.0 + width
+        let w = (item.x + item.w - start).min(80.0)
+        if w > 0.0 { list.push(Paint { op: "rule", x: start, y, w, ink: 0xdd1734 }) }
+    }
+}
+
+priv fn choice(mut list: Vec<Paint>, item: Item) {
+    let offline = item.key == "offline"
+    let size: f32 = if item.small { 24.0 } else { 30.0 }
+    let left = item.x + item.w * (if item.small { 0.08 } else { 0.11 })
+    let x = left + size + (if item.small { 8.0 } else { 18.0 })
+    let y = item.y + item.h / 2.0
+    let arrow = item.x + item.w * 0.91 - 22.0
+    let path = if offline { "M9 22c1-5 6-6 6-12l-3 3-5 1-2 3-3-3 6-8 3-1V1l4 4c7 1 9 8 7 17zM7 22h17v4H7zM9 9l2-1" }
+        else { "M2.5 14a11.5 11.5 0 1 0 23 0a11.5 11.5 0 1 0-23 0M9 14a5 11.5 0 1 0 10 0a5 11.5 0 1 0-10 0M3 11h22M3 17h22" }
+    icon(mut list, path, left, y - size / 2.0, size / 28.0, IVORY, 1.5)
+    list.push(Paint { op: "label", text: std.text.upper(item.text), x,
+        y: y - item.subsize * 0.64, size: item.size, tracking: item.size * 0.10, w: (arrow - x - 6.0).max(1.0) })
+    label(mut list, item.note, x, y + 3.0 + item.size * 0.64, (arrow - x - 6.0).max(1.0),
+        item.subsize, if offline { 0xfff1ef } else { MUTED }, false)
+    list.push(Paint { op: "path", text: "M1 8h19M13 1l7 7-7 7", x: arrow, y: y - 8.0,
+        ink: 0xffffff, stroke: 1.5, hover: item.key.clone() })
+}
+
+priv fn paint_item(mut list: Vec<Paint>, item: Item, choosing: bool) {
+    let x = item.x
+    let y = item.y + item.h / 2.0
+    let w = item.w
+    if item.brush >= 0 {
+        let dx = if item.kind == "choice" { 0.04 * w } else { 3.0 }
+        let dy = if item.kind == "choice" { 0.10 * item.h } else { 3.0 }
+        list.push(Paint { op: "brush", x: x - dx, y: item.y - dy, w: w + 2.0 * dx,
+            h: item.h + 2.0 * dy, size: item.brush.to_f32(), hover: item.key.clone() })
+    }
+    if item.kind == "eyebrow" { eyebrow(mut list, item, choosing) }
+    else if item.kind == "display" {
+        list.push(Paint { op: "label", x: if item.center { x + w / 2.0 } else { x - item.size * 0.035 },
+            y: y + item.size * 0.12, w: item.size * 4.49, text: item.text.clone(), font: "Bodoni", weight: 760,
+            size: item.size, tracking: -0.055 * item.size, stroke: item.size * 0.004,
+            scale: 0.71, center: item.center, ink: item.ink })
+    } else if item.kind == "serif" {
+        list.push(Paint { op: "label", x, y: y + item.size * 0.1, w, text: item.text.clone(),
+            font: "Bodoni", weight: if item.key == "wordmark" { 700 } else { 650 }, size: item.size })
+    } else if item.kind == "choice" { choice(mut list, item) }
+    else if item.kind == "credit" {
+        list.push(Paint { op: "label", x, y, w: 81.0, size: 10.0, ink: 0x97898d, tracking: 1.6, text: "BUILT WITH" })
+        icon(mut list, "M6 0Q0 9 0 10a6 6 0 0 0 12 0Q12 9 6 0", x + 82.0, y - 8.0, 1.0, 0xef233f, 0.0)
+        list.push(Paint { op: "label", x: x + 100.0, y, w: 54.0, size: 14.0, font: "system-ui", weight: 900,
+            tracking: 0.56, text: "BLOOD", ink: 0xef233f })
+    } else if item.kind == "seat" {
+        list.push(Paint { op: "box", x, y: item.y, w, h: item.h, ink: 0x080b10 })
+        icon(mut list, "M1 5a4 4 0 1 0 8 0a4 4 0 1 0-8 0", x + 10.0, y - 15.0, 1.0, item.ink,
+            if item.key == "white" { 0.0 } else { 1.0 })
+        label(mut list, item.text, x + 26.0, y - 10.0, w - 32.0, 13.0, IVORY, false)
+        label(mut list, item.note, x + 10.0, y + 10.0, w - 20.0, 12.0, MUTED, false)
+    } else if item.kind == "fullscreen" {
+        let path = if item.text == "Exit fullscreen" { "M3 7h4V3m10 4h-4V3M7 17v-4H3m14 0h-4v4" }
+            else { "M7 3H3v4m10-4h4v4M3 13v4h4m10-4v4h-4" }
+        icon(mut list, path, x + w / 2.0 - 8.5, y - 8.5, 0.85, item.ink, 1.35)
+    } else if item.kind != "input" && !item.text.is_empty() {
+        let lines = item.text.split("\n")
+        for i in 0..lines.len() {
+            list.push(Paint { op: "label", text: lines[i].clone(), x: if item.center { x + w / 2.0 } else { x },
+                y: item.y + (i.to_f32() + 0.5) * item.h / lines.len().to_f32() + item.size * 0.1,
+                w, size: item.size, ink: item.ink, center: item.center,
+                tracking: if item.kind == "tagline" { item.size * 0.035 } else { 0.0 } })
+        }
+    }
+}
+
+fn paint(items: Vec<Item>, choosing: bool) -> Vec<Paint> {
+    let list: Vec<Paint> = []
+    for i in 0..items.len() {
+        let start = list.len()
+        paint_item(mut list, items[i], choosing)
+        if items[i].disabled {
+            for j in start..list.len() { list[j].alpha = 0.65; list[j].hover = "" }
+        }
+    }
+    list
+}

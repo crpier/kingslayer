@@ -1,0 +1,74 @@
+namespace chess
+
+// Loading the board, choosing a seat, and receiving the first usable frame
+// are independent. In particular a chooser can close before the atlas loads.
+@repr(C) @derive(Copy)
+pub struct Stage {
+    ready: u32 = 0
+    available: u32 = 0
+    denied: u32 = 0
+    painted: u32 = 0
+}
+
+@derive(std.Json)
+priv struct StageEvent {
+    action: str
+    focused: bool, touch: bool, fullscreen: bool
+    progress: str = ""
+}
+
+@derive(std.Json)
+priv struct Announcement {
+    state: str, message: str
+    fullscreen: str, ready: bool, inert: bool, active: bool
+    failure: bool = false
+}
+
+priv fn stage_message(s: Stage, e: StageEvent) -> (str, str) {
+    if s.denied != 0 { return ("notice", "Fullscreen unavailable. Keep playing here.") }
+    if !e.progress.is_empty() {
+        let progress = if e.progress == "Running..." { "Preparing the board…" } else { e.progress.clone() }
+        return ("loading", move progress)
+    }
+    if s.ready == 0 { return ("loading", "Loading game…") }
+    if e.focused && e.action != "blur" { return ("focused", "Board focused") }
+    if e.touch { return ("ready", "Tap the board to play") }
+    ("ready", "Click the board to play")
+}
+
+priv fn update_stage(mut b: Browser, e: StageEvent) -> Announcement {
+    let active = b.stage.available
+    match e.action {
+        "ready" => { b.stage.ready = 1 },
+        "enable" => { b.stage.available = 1 },
+        "disable" => { b.stage.available = 0; b.stage.painted = 0 },
+        "denied" => { b.stage.denied = 1 },
+        "fullscreen" => { b.stage.denied = 0 },
+        _ => {}
+    }
+    if active != b.stage.available || e.action == "blur" || e.action == "visibility" { interrupt(mut b) }
+    let s = b.stage
+    let (state, message) = stage_message(s, e)
+    let label = if e.fullscreen { "Exit fullscreen" } else { "Enter fullscreen" }
+    let result = Announcement { state, message, fullscreen: move label,
+        ready: s.ready != 0, active: s.available != 0, inert: s.ready == 0 || s.available == 0 }
+    let stopped = "Game stopped unexpectedly. Reload to retry."
+    if e.action == "abort" || e.progress == stopped {
+        result.failure = true
+        result.message = if s.ready == 0 && e.progress != stopped { "Game could not start. Reload to retry." } else { stopped }
+    }
+    result
+}
+
+@export("ui_announcement")
+pub fn announcement(mut b: Browser, bytes: [u8], mut out: [u8]) -> u32 {
+    let event = std.json.decode_bytes<StageEvent>(bytes) ?? { return 0 }
+    copy_text(mut out, std.json.encode(update_stage(mut b, event)))
+}
+
+@export("ui_reveal")
+pub fn reveal(mut b: Browser) -> bool {
+    if b.stage.painted != 0 || b.stage.available == 0 || b.stage.ready == 0 { return false }
+    b.stage.painted = 1
+    true
+}

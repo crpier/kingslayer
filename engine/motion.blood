@@ -4,16 +4,8 @@ namespace chess
 // match, routes, or hit regions.
 priv const SCENERY: u32 = 8
 priv const VEIL: u32 = 9
-priv const TAPER: u32 = 19
 priv const CLOT: u32 = 0x21050d
 priv const GARNET: u32 = 0x870f24
-
-// Broad at the base, sharp at the tip. Used for cuts and the small
-// inward-pointing selection marks, never for a legal destination.
-priv fn taper(mut c: Canvas, base: Point, tip: Point, width: f64, color: u32) {
-    add_draw(mut c, Draw { op: TAPER, color, x: base.x.to_f32(), y: base.y.to_f32(),
-        w: tip.x.to_f32(), h: tip.y.to_f32(), size: width.to_f32() })
-}
 
 priv fn phase(ms: u64, period: u64) -> f64 {
     (ms % period).to_f64() / period.to_f64()
@@ -29,6 +21,42 @@ priv fn orbit(p: Point, radius: f64, angle: f64) -> Point {
 priv fn veil(mut c: Canvas, x: f64, y: f64, w: f64, h: f64, color: u32, alpha: f64) {
     add_draw(mut c, Draw { op: VEIL, x: x.to_f32(), y: y.to_f32(), w: w.to_f32(), h: h.to_f32(),
         color, size: alpha.to_f32() })
+}
+
+// The title art uses a 1600 x 900 design space. The host composites this
+// list additively over the matching smoke sample while the chooser is open.
+@export("ui_title")
+pub fn canvas_title(mut c: Canvas, seconds: f64) -> u32 { title_lights(mut c, seconds) }
+
+pub fn title_lights(mut c: Canvas, seconds: f64) -> u32 {
+    c.count = 0
+    c.used = 0
+    let pi = 3.141592653589793
+    for i in 0..2 {
+        let a = i.to_f64() * pi + seconds * 0.43
+        let p = Point { x: 1190.0 + a.cos() * 214.0, y: 264.0 + a.sin() * 213.0 }
+        // Optional three-stop glow: center alpha, middle offset, color
+        // and alpha, then the transparent outer color.
+        let stops: [f32; 24] = [0.0; 24]
+        stops[0] = 186.0
+        stops[1] = 0.14
+        stops[2] = 0xff2316u32.to_f32()
+        stops[3] = 82.0
+        stops[4] = 0xdb0010u32.to_f32()
+        add_draw(mut c, Draw { op: GLOW, color: 0xff7154, x: p.x.to_f32(), y: p.y.to_f32(),
+            w: 77.0, size: 1.0, count: 1, geometry: stops })
+    }
+    for i in 0..63 {
+        let age = seconds / (5 + i % 7).to_f64() + i.to_f64() * 0.618
+        let f = age - age.floor()
+        let x = 718.0 + (i * 197 % 864).to_f64() + 32.0 * (i.to_f64() + f * 5.0).sin()
+        let y = 709.0 - f * (340 + i * 123 % 380).to_f64()
+        let size = (pi * f).sin() * (1.0 + (i % 3).to_f64() * 0.55)
+        let gold = i % 3 == 0
+        veil(mut c, x, y, size, size * 2.4, if gold { 0xffae75 } else { 0xf23925 },
+            if gold { 191.0 / 255.0 } else { 176.0 / 255.0 })
+    }
+    c.count
 }
 
 priv fn atmosphere(mut c: Canvas, t: Table) {

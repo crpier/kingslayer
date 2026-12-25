@@ -1,0 +1,153 @@
+namespace shell
+
+// Linked directly to chess3.wasm exports. All offsets in this service are
+// opaque addresses in engine memory, never pointers into interface.wasm.
+extern service Engine {
+    fn size() -> u32 = "ui_size"
+    fn display_size() -> u32 = "ui_canvas_size"
+    fn text_offset() -> u32 = "ui_text_offset"
+    fn text_size(display: u32) -> u32 = "ui_text_size"
+    fn reset(table: u32, online: u32, side: u32) = "ui_reset"
+    fn frame(browser: u32, table: u32, game: u32, log: u32, w: f64, h: f64,
+        touch: u32, focus: u32, now: f64) = "ui_browser_frame"
+    fn draw(browser: u32, table: u32, game: u32, display: u32, previous: u32, reduced: bool) -> u32 = "ui_present"
+    fn viewport(browser: u32, out: u32, len: u32, w: f64, h: f64, dpr: f64, pw: f64, ph: f64) -> bool = "ui_viewport"
+    fn layer_bytes(coarse: bool) -> u32 = "ui_layer_bytes"
+    fn layer(browser: u32, display: u32, out: u32, len: u32, coarse: bool, title: bool,
+        now: f64, visible: bool, loaded: bool, reduced: bool) -> i32 = "ui_layer"
+    fn sample(browser: u32, display: u32, pixels: u32, len: u32) -> u32 = "ui_sample"
+    fn crop(out: u32, len: u32, iw: f64, ih: f64, w: f64, h: f64) = "ui_crop"
+}
+
+extern service Screen {
+    fn allocate(size: u32) -> u32 = "dom_allocate"
+    fn data(mut values: [f64]) = "dom_data"
+    fn copy(src: u32, @ptr mut dest: [Draw], bytes: u32) = "dom_records"
+    fn labels(src: u32, mut dest: [u8]) = "dom_bytes"
+    fn upload(ptr: u32, width: u32, height: u32, title: bool) = "dom_upload"
+    fn pixels(ptr: u32, bytes: u32) = "dom_pixels"
+    fn title(visible: bool) = "dom_title"
+    fn target(layer: bool) = "dom_context"
+    fn lighter() = "dom_lighter"
+    fn backdrop(layer: bool, x: f64, y: f64, w: f64, h: f64, dw: f64, dh: f64) = "dom_backdrop"
+    fn resize(w: f64, h: f64, sx: f64, sy: f64) = "dom_viewport"
+}
+
+// A single scratch image holds the source and deformed RGBA pixels.
+// Layer dimensions depend on the initial pointer class. Changing input
+// devices mid-game affects layout only, never the size of this allocation.
+@repr(C)
+pub struct Runtime {
+    browser: u32, table: u32, game: u32, log: u32, buffer: u32
+    front: u32, back: u32
+    pixels: u32 = 0, bytes: u32 = 0, coarse: u32
+    width: f64 = 0.0, height: f64 = 0.0
+    scenery_w: f64, scenery_h: f64
+}
+
+@export("panel_runtime_size")
+pub fn runtime_size() -> u32 { std.mem.size_of<Runtime>().to_u32() }
+
+@export("panel_start")
+pub fn start(mut r: Runtime, browser: u32, game: u32, log: u32, buffer: u32,
+    coarse: u32, iw: f64, ih: f64) -> u32 needs { Engine, Screen } {
+    let table = Screen.allocate(Engine.size())
+    let bytes = Engine.display_size()
+    r = Runtime { browser, table, game, log, buffer, coarse, scenery_w: iw, scenery_h: ih,
+        front: Screen.allocate(bytes), back: Screen.allocate(bytes) }
+    Engine.reset(table, 0, 0)
+    table
+}
+
+// Copy only active records and UTF-8 bytes. The two memories can grow
+// independently between calls; neither side caches a typed array view.
+@repr(C)
+pub struct Display {
+    items: [Draw; 1536]
+    text: [u8; 16384]
+}
+
+@export("panel_display_size")
+pub fn display_size() -> u32 { std.mem.size_of<Display>().to_u32() }
+
+@export("panel_records")
+pub fn records(mut dst: Display, display: u32, count: u32) needs { Engine, Screen, Graphics } {
+    transfer(mut dst, display, count)
+}
+
+fn transfer(mut dst: Display, display: u32, count: u32) needs { Engine, Screen, Graphics } {
+    let used = Engine.text_size(display)
+    let bytes = count * std.mem.size_of<Draw>().to_u32()
+    if count.to_u64() > dst.items.len() || bytes > Engine.text_offset() || used.to_u64() > dst.text.len() { return }
+    Screen.copy(display, mut dst.items, bytes)
+    Screen.labels(display + Engine.text_offset(), mut dst.text[0..used.to_u64()])
+    board(dst.items[0..count.to_u64()], dst.text[0..used.to_u64()])
+}
+
+fn background(mut r: Runtime, title: bool, now: f64, visible: bool, loaded: bool, reduced: bool,
+    mut size: [f64]) -> i32 needs { Engine, Screen } {
+    let coarse = r.coarse != 0
+    let op = Engine.layer(r.browser, r.back, r.buffer, 3, coarse, title, now, visible, loaded, reduced)
+    if op < 0 { return -1 }
+    Screen.data(mut size)
+    if op == 0 { return 0 }
+    if op == 2 {
+        if r.pixels == 0 { r.pixels = Screen.allocate(Engine.layer_bytes(coarse)) }
+        let w = size[0].to_u32()
+        let h = size[1].to_u32()
+        r.bytes = w * h * 4
+        Screen.upload(r.pixels, w, h, title)
+    }
+    let lights = Engine.sample(r.browser, r.back, r.pixels, r.bytes / 2)
+    Screen.pixels(r.pixels + r.bytes, r.bytes)
+    lights.to_i32()
+}
+
+// Network delivery occurs before this call, and input delivery between
+// step and present. Socket writes and focus changes may dispatch events;
+// no borrowed runtime state crosses either boundary.
+@export("panel_step")
+pub fn step(mut r: Runtime, mut dst: Display, now: f64, dpr: f64, pw: f64, ph: f64,
+    touch: u32, focus: u32, inert: bool, visible: bool, loaded: bool, reduced: bool) -> u32
+    needs { Engine, Screen, Graphics, Document } {
+    let size: [f64; 4] = [0.0; 4]
+    let lights = background(mut r, true, now, visible, loaded, reduced, mut size)
+    if lights < 0 { Screen.title(false) }
+    if lights > 0 {
+        Screen.target(true)
+        Graphics.save()
+        Graphics.scale(size[2], size[2])
+        Screen.lighter()
+        transfer(mut dst, r.back, lights.to_u32())
+        Graphics.restore()
+        Screen.title(true)
+    }
+    Document.select("stage")
+    r.width = Document.width().to_f64()
+    r.height = Document.height().to_f64()
+    let resize = Engine.viewport(r.browser, r.buffer, 4, r.width, r.height, dpr, pw, ph)
+    Screen.data(mut size)
+    if size[0] > 0.0 { Screen.resize(size[0], size[1], size[2], size[3]) }
+    let flags: u32 = if resize { 1 } else { 0 }
+    if inert || r.width <= 0.0 || r.height <= 0.0 { return flags }
+    Engine.frame(r.browser, r.table, r.game, r.log, r.width, r.height, touch, focus, now)
+    flags | 2
+}
+
+@export("panel_present")
+pub fn present(mut r: Runtime, mut dst: Display, reduced: bool) needs { Engine, Screen, Graphics } {
+    let count = Engine.draw(r.browser, r.table, r.game, r.back, r.front, reduced)
+    if count == 0 { return }
+    let size: [f64; 4] = [0.0; 4]
+    let animated = background(mut r, false, 0.0, true, true, reduced, mut size) >= 0
+    let w = if animated { size[0] } else { r.scenery_w }
+    let h = if animated { size[1] } else { r.scenery_h }
+    Engine.crop(r.buffer, 4, w, h, r.width, r.height)
+    Screen.data(mut size)
+    Screen.target(false)
+    Screen.backdrop(animated, size[0], size[1], size[2], size[3], r.width, r.height)
+    transfer(mut dst, r.back, count)
+    let last = r.front
+    r.front = r.back
+    r.back = last
+}

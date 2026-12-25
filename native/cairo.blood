@@ -1,0 +1,65 @@
+namespace desktop
+
+// Opaque native handles. A surface owns pixels; a context draws into one.
+@repr(transparent) @derive(Copy) struct Surface { priv ptr: u64 = 0 }
+@repr(transparent) @derive(Copy) struct Context { priv ptr: u64 }
+@repr(transparent) @derive(Copy) struct Pattern { priv ptr: u64 }
+@repr(C) @derive(Copy) struct Extents {
+    x: f64 = 0.0, y: f64 = 0.0, width: f64 = 0.0, height: f64 = 0.0
+    advance: f64 = 0.0, vertical: f64 = 0.0
+}
+
+extern service Cairo {
+    fn screen(display: u64, win: u64, visual: u64, w: i32, h: i32) -> Surface = "cairo_xlib_surface_create"
+    fn resize(s: Surface, w: i32, h: i32) = "cairo_xlib_surface_set_size"
+    fn image(format: i32, w: i32, h: i32) -> Surface = "cairo_image_surface_create"
+    fn pixels(@ptr mut data: [u32], format: i32, w: i32, h: i32, stride: i32) -> Surface = "cairo_image_surface_create_for_data"
+    fn png(path: std.ffi.CStr) -> Surface = "cairo_image_surface_create_from_png"
+    fn capture(s: Surface, path: std.ffi.CStr) -> i32 = "cairo_surface_write_to_png"
+    fn width(s: Surface) -> i32 = "cairo_image_surface_get_width"
+    fn height(s: Surface) -> i32 = "cairo_image_surface_get_height"
+    fn status(s: Surface) -> i32 = "cairo_surface_status"
+    fn flush(s: Surface) = "cairo_surface_flush"
+    fn release(s: Surface) = "cairo_surface_destroy"
+    fn create(s: Surface) -> Context = "cairo_create"
+    fn destroy(c: Context) = "cairo_destroy"
+    fn save(c: Context) = "cairo_save"
+    fn restore(c: Context) = "cairo_restore"
+    fn translate(c: Context, x: f64, y: f64) = "cairo_translate"
+    fn scale(c: Context, x: f64, y: f64) = "cairo_scale"
+    fn rotate(c: Context, angle: f64) = "cairo_rotate"
+    fn source_image(c: Context, s: Surface, x: f64, y: f64) = "cairo_set_source_surface"
+    fn source(c: Context) -> Pattern = "cairo_get_source"
+    fn filter(p: Pattern, mode: i32) = "cairo_pattern_set_filter"
+    fn paint(c: Context) = "cairo_paint"
+    fn alpha(c: Context, alpha: f64) = "cairo_paint_with_alpha"
+    fn ink(c: Context, r: f64, g: f64, b: f64, alpha: f64) = "cairo_set_source_rgba"
+    fn radial(x: f64, y: f64, r: f64, x2: f64, y2: f64, r2: f64) -> Pattern = "cairo_pattern_create_radial"
+    fn stop(p: Pattern, at: f64, r: f64, g: f64, b: f64, alpha: f64) = "cairo_pattern_add_color_stop_rgba"
+    fn gradient(c: Context, p: Pattern) = "cairo_set_source"
+    fn drop_pattern(p: Pattern) = "cairo_pattern_destroy"
+    fn join(c: Context, mode: i32) = "cairo_set_line_join"
+    fn begin(c: Context) = "cairo_new_path"
+    fn point(c: Context, x: f64, y: f64) = "cairo_move_to"
+    fn line(c: Context, x: f64, y: f64) = "cairo_line_to"
+    fn close(c: Context) = "cairo_close_path"
+    fn clip(c: Context) = "cairo_clip"
+    fn rect(c: Context, x: f64, y: f64, w: f64, h: f64) = "cairo_rectangle"
+    fn arc(c: Context, x: f64, y: f64, r: f64, start: f64, end: f64) = "cairo_arc"
+    fn fill(c: Context) = "cairo_fill"
+    fn line_width(c: Context, width: f64) = "cairo_set_line_width"
+    fn stroke(c: Context) = "cairo_stroke"
+    fn dash(c: Context, @ptr dashes: [f64], n: i32, offset: f64) = "cairo_set_dash"
+    fn font(c: Context, face: u64) = "cairo_set_font_face"
+    fn size(c: Context, size: f64) = "cairo_set_font_size"
+    fn measure(c: Context, @ptr text: [u8], mut ext: Extents) = "cairo_text_extents"
+    fn text(c: Context, @ptr text: [u8]) = "cairo_show_text"
+    fn font_face(face: u64, flags: i32) -> u64 = "cairo_ft_font_face_create_for_ft_face"
+    fn font_status(font: u64) -> i32 = "cairo_font_face_status"
+    fn drop_font(font: u64) = "cairo_font_face_destroy"
+    fn reset_cache() = "cairo_debug_reset_static_data"
+    fn init_fonts(@ptr mut library: [u64]) -> i32 = "FT_Init_FreeType"
+    fn open_face(library: u64, path: std.ffi.CStr, index: i64, @ptr mut face: [u64]) -> i32 = "FT_New_Face"
+    fn close_face(face: u64) -> i32 = "FT_Done_Face"
+    fn close_fonts(library: u64) -> i32 = "FT_Done_FreeType"
+}

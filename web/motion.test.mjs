@@ -1,9 +1,61 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import { instantiate } from './codec.js';
+import { instantiate } from '../scripts/inspect-engine.mjs';
 
 const module = new WebAssembly.Module(readFileSync(new URL('../target/chess3.wasm', import.meta.url)));
+
+test('the browser repaints once after a fractional resize and shares one layer across scenes', () => {
+  const engine = instantiate(module);
+  const { wasm, alloc, buffer, game, log } = engine;
+  const browser = alloc(wasm.ui_browser_size()), table = alloc(wasm.ui_size());
+  const a = alloc(wasm.ui_canvas_size()), b = alloc(wasm.ui_canvas_size());
+  wasm.ui_browser_init(browser);
+  wasm.new_game(game);
+  wasm.ui_reset(table, 0, 0);
+  wasm.ui_frame(table, game, log, 1001, 641, 0, 1, 0, 0);
+  const layer = (title, now, reduced = false) => wasm.ui_layer(browser, a, buffer, 3, false, title, now, true, true, reduced);
+  assert.equal(layer(true, 0), 2);
+  assert.equal(engine.data()[0], 1408);
+  assert.equal(wasm.ui_layer_bytes(false), 1408 * 792 * 8);
+  assert.equal(layer(true, 39), 0);
+  assert.equal(layer(true, 40), 1);
+  assert.equal(layer(true, 80, true), -1);
+  assert.ok(wasm.ui_present(browser, table, game, a, b, 0));
+  assert.equal(layer(false, 80), 2);
+  assert.equal(engine.data()[0], 896);
+  assert.equal(layer(false, 100), 0);
+  assert.equal(layer(true, 100), 2);
+  assert.equal(wasm.ui_present(browser, table, game, b, a, 0), 0);
+  assert.equal(wasm.ui_viewport(browser, buffer, 4, 1001, 641, 1.25, 1001, 641), 1);
+  assert.deepEqual([...engine.data().slice(0, 4)], [1251, 801, 1251 / 1001, 801 / 641]);
+  assert.ok(wasm.ui_present(browser, table, game, b, a, 0));
+  assert.equal(wasm.ui_present(browser, table, game, a, b, 0), 0);
+  assert.ok(wasm.ui_present(browser, table, game, a, b, 1));
+  assert.equal(layer(false, 100), -1);
+});
+
+test('title lights track the eclipse and reuse the board buffer without changing the match', () => {
+  const engine = instantiate(module);
+  const { wasm, alloc, game } = engine;
+  const a = alloc(wasm.ui_canvas_size()), b = alloc(wasm.ui_canvas_size());
+  wasm.new_game(game);
+  const before = engine.snapshot().state;
+  for (const t of [0, 0.04, 29.8, 900]) {
+    assert.equal(wasm.ui_title(a, t), 65);
+    const f = new Float32Array(wasm.memory.buffer, a, 65 * 32);
+    assert.equal(f[2], Math.fround(1190 + Math.cos(t * .43) * 214));
+    assert.equal(f[3], Math.fround(264 + Math.sin(t * .43) * 213));
+    assert.ok(Math.abs(f[2] + f[34] - 2380) < .001);
+    assert.ok(Math.abs(f[3] + f[35] - 528) < .001);
+    for (let i = 64; i < f.length; i += 32) assert.ok(f[i + 4] >= 0 && f[i + 4] <= 2.1);
+    wasm.ui_title(b, t);
+    assert.equal(wasm.ui_changed(a, b), 0);
+    wasm.ui_title(b, t + .04);
+    assert.equal(wasm.ui_changed(a, b), 1);
+  }
+  assert.deepEqual(engine.snapshot().state, before);
+});
 
 test('smoke and water move while the king and source image stay fixed', () => {
   const { wasm, alloc } = instantiate(module);
@@ -37,7 +89,7 @@ test('live ambient motion freezes on pause and reduced motion preserves game sta
   function render() {
     wasm.ui_frame(table, game, log, 1280, 900, 0, 1, 0, 64);
     const count = wasm.ui_draw(canvas, table, game);
-    return new Uint8Array(wasm.memory.buffer, canvas, count * 176).slice();
+    return new Uint8Array(wasm.memory.buffer, canvas, count * 128).slice();
   }
   const first = render();
   assert.notDeepEqual(first, render());
@@ -72,10 +124,10 @@ test('online losses survive a busy snapshot, pause, and play once per round', ()
     wasm.ui_frame(table, game, log, 390, 844, 1, 1, 0, ms);
     const n = wasm.ui_draw(canvas, table, game);
     assert.ok(n < 1536);
-    const words = new Uint32Array(wasm.memory.buffer, canvas, n * 44);
+    const words = new Uint32Array(wasm.memory.buffer, canvas, n * 32);
     const fragments = [];
-    for (let i = 0; i < words.length; i += 44) {
-      if (words[i] === 21) fragments.push(Array.from(words.slice(i + 1, i + 8)));
+    for (let i = 0; i < words.length; i += 32) {
+      if (words[i] === 21) fragments.push(Array.from(words.slice(i + 1, i + 32)));
     }
     return fragments;
   }
@@ -117,9 +169,9 @@ test('new snapshots advance the match while an unrelated mover holds and resumes
     showEvents(table, state.recent);
     wasm.ui_frame(table, game, log, 1280, 900, 0, 1, 0, 20);
     const n = wasm.ui_draw(canvas, table, game);
-    const words = new Uint32Array(wasm.memory.buffer, canvas, n * 44);
-    const coords = new Float32Array(wasm.memory.buffer, canvas, n * 44);
-    for (let i = 0; i < words.length; i += 44) {
+    const words = new Uint32Array(wasm.memory.buffer, canvas, n * 32);
+    const coords = new Float32Array(wasm.memory.buffer, canvas, n * 32);
+    for (let i = 0; i < words.length; i += 32) {
       if (words[i] === 4 && words[i + 1] === 5) return coords[i + 3];
     }
     assert.fail('missing pawn sprite');

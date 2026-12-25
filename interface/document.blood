@@ -1,0 +1,155 @@
+namespace shell
+
+// The host supplies live DOM measurements and applies changes synchronously.
+// Focus and showModal run after these calls return: they can dispatch blur
+// events and cause another layout before the current one is released.
+extern service Document {
+    fn select(id: [u8]) = "dom_select"
+    fn label(text: [u8]) = "dom_label"
+    fn attribute(name: [u8], value: [u8]) = "dom_attribute"
+    fn hidden(value: bool) = "dom_hidden"
+    fn session(value: bool) = "dom_session"
+    fn invite(path: [u8]) = "dom_invite"
+    fn target(x: f32, y: f32, w: f32, h: f32, disabled: bool) = "dom_target"
+    fn bind(action: [u8]) = "dom_bind"
+    fn width() -> f32 = "dom_width"
+    fn height() -> f32 = "dom_height"
+    fn dialog(width: f32, height: f32, portrait: bool) = "dom_dialog"
+    fn active() -> bool = "dom_active"
+    fn hovered() -> bool = "dom_hover"
+    fn focused() -> bool = "dom_focus"
+    fn resize(w: u32, h: u32, density: f64) = "dom_resize"
+    fn clear(width: f32, height: f32) = "dom_clear"
+    fn schedule(toolbar: bool) = "dom_schedule"
+}
+
+// Keep the modal, its launcher and the live region in sync even when the
+// board is uncovered. Only the host knows the absolute deployment URL.
+fn session(fields: Map<str, str>) -> bool needs { Document } {
+    let screen = field(fields, "screen")
+    let online = fields.contains("status")
+    Document.session(online)
+    Document.select("online-status")
+    Document.hidden(!online)
+    if online { Document.label(field(fields, "status")) }
+    Document.select("online")
+    Document.label(field(fields, "trigger"))
+    Document.hidden(false)
+    Document.attribute("aria-expanded", if screen.is_empty() { "false" } else { "true" })
+    Document.select("online-invite")
+    Document.invite(field(fields, "url"))
+    if screen.is_empty() { return false }
+    Document.select("online-panel")
+    Document.attribute("data-screen", screen)
+    true
+}
+
+fn hide_panel(mut s: State) needs { Document } {
+    for node in s.brushes.nodes {
+        Document.select(node.id)
+        Document.hidden(true)
+    }
+    s.brushes = Brushes {}
+    s.key = ""
+}
+
+fn update_controls(previous: Vec<Semantic>, frame: Frame, bar: bool) needs { Document } {
+    if !bar {
+        Document.dialog(frame.width, frame.height, frame.portrait)
+        for item in previous {
+            let visible = false
+            for next in frame.nodes {
+                if next.id == item.id { visible = true; break }
+            }
+            if !visible {
+                Document.select(item.id)
+                Document.hidden(true)
+            }
+        }
+    }
+    for node in frame.nodes {
+        Document.select(node.id)
+        if !bar {
+            Document.hidden(false)
+            Document.label(node.label)
+        }
+        if node.target {
+            Document.target(node.x, node.y, node.w, node.h, node.disabled)
+            Document.attribute("aria-description", node.description)
+            if !node.action.is_empty() && node.action != "fullscreen" { Document.bind(node.action) }
+        }
+    }
+}
+
+fn schedule(mut s: State) needs { Document } {
+    if s.pending || s.brushes.nodes.is_empty() { return }
+    s.pending = true
+    Document.schedule(s.model.toolbar)
+}
+
+@export("panel_invalidate")
+pub fn invalidate(handle: u64) needs { Document } {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return }
+    defer { std.hot.box_put<State>(handle, move s) }
+    schedule(mut s)
+}
+
+// Repaint only when a brush changes or a browser event invalidates the
+// surface. A pressed button fills immediately, even on a touch-only screen.
+@export("panel_tick")
+pub fn tick(handle: u64, now: f64, hover: bool, reduced: bool) needs { Document, Graphics } {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return }
+    defer { std.hot.box_put<State>(handle, move s) }
+    s.pending = false
+    if s.brushes.nodes.is_empty() { return }
+    let hot = 0u32
+    let down = 0u32
+    for i in 0..std.num.min(s.brushes.nodes.len(), 32) {
+        let item = s.brushes.nodes[i]
+        if !item.target { continue }
+        Document.select(item.id)
+        let mask = 1u32 << i.to_u32()
+        if Document.active() { down = down | mask }
+        if Document.focused() || (hover && Document.hovered()) { hot = hot | mask }
+    }
+    Document.clear(s.bounds[0], s.bounds[1])
+    if paint_panel(mut s.brushes, now, hot, down, reduced) { schedule(mut s) }
+}
+
+@export("panel_show")
+pub fn show(handle: u64, now: f64, bar: bool, ratio: f64, reduced: bool, labels: [u8]) -> bool needs { Document, Graphics } {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return false }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let key = std.text.from_utf8_lossy(labels)
+    if !bar && key == s.key && s.brushes.nodes.is_empty() { return true }
+    Document.select("toolbar")
+    let height = Document.height()
+    if !bar { Document.select("stage") }
+    let width = Document.width()
+    if bar {
+        if width <= 0.0 || height <= 0.0 { return true }
+    } else {
+        height = (height + Document.height()).max(1.0)
+        width = width.max(1.0)
+    }
+    let density = ratio.clamp(1.0, 4.0)
+    if key != s.key || width != s.model.width || height != s.model.height {
+        let fields = std.json.decode<Map<str, str>>(key) ?? { return false }
+        if !bar && key != s.key && !session(fields) {
+            hide_panel(mut s)
+            s.key = move key
+            return true
+        }
+        let previous = s.brushes.nodes.clone()
+        let frame = arrange(mut s, now, width, height, move fields)
+        update_controls(previous, frame, bar)
+        s.bounds = [frame.width, frame.height]
+        s.key = move key
+    } else if s.density == density { return true }
+    s.density = density
+    Document.resize((s.bounds[0].to_f64() * density).ceil().to_u32(),
+        (s.bounds[1].to_f64() * density).ceil().to_u32(), density)
+    let _ = paint_panel(mut s.brushes, now, 0, 0, reduced)
+    schedule(mut s)
+    true
+}

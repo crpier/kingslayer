@@ -1,0 +1,383 @@
+namespace chess
+
+// Named v1 values, shared by the Worker, browser and durable checkpoints.
+// Coordinates on the wire must have both components (Hex has defaults).
+@derive(std.Json, Copy, Eq)
+priv struct Tile { q: i32, r: i32 }
+
+priv fn tile_of(h: Hex) -> Tile { Tile { q: h.q, r: h.r } }
+priv fn Tile.hex(h: Tile) -> Hex { hex(h.q, h.r) }
+
+priv fn kind_id(kind: str) -> u32 {
+    match kind {
+        "Pawn" => PAWN, "Knight" => KNIGHT, "Bishop" => BISHOP, "Rook" => ROOK,
+        "Queen" => QUEEN, "King" => KING, _ => 0
+    }
+}
+
+@derive(std.Json)
+priv struct WireMove {
+    @std.Json(rename: "from") origin: Tile
+    to: Tile, promotion: Option<str>
+}
+
+priv fn WireMove.order(m: WireMove) -> Option<Order> {
+    let order = Order { origin: m.origin.hex(), to: m.to.hex() }
+    if !order.origin.on_board() || !order.to.on_board() { return .None }
+    if m.promotion is .Some(kind) {
+        order.promotion = kind_id(kind)
+        if order.promotion < KNIGHT || order.promotion > QUEEN { return .None }
+    }
+    .Some(order)
+}
+
+priv fn wire_move(order: Order) -> WireMove {
+    WireMove { origin: tile_of(order.origin), to: tile_of(order.to),
+        promotion: if order.promotion == 0 { .None } else { .Some(name(order.promotion)) } }
+}
+
+@derive(std.Json)
+@std.Json(tag: "op", rename_all: "lowercase", deny_unknown_fields)
+priv enum Command {
+    Move { id: u64, mv: WireMove },
+    Queue { id: u64, mv: WireMove },
+    Trim { id: u64, @std.Json(rename: "from") start: u32, expected: Vec<WireMove> },
+    Resign, Forfeit
+}
+
+priv fn encoded_command(d: [f64]) -> str {
+    let id = d[1].to_u64()
+    if d[0] == 3.0 {
+        let expected: Vec<WireMove> = []
+        for i in 0..d[3].to_u64() { expected.push(wire_move(read_order(d, 4 + 5 * i))) }
+        return std.json.encode(Command.Trim { id, start: d[2].to_u32(), expected: move expected })
+    }
+    let mv = wire_move(read_order(d, 4))
+    if d[0] == 2.0 { std.json.encode(Command.Queue { id, mv: move mv }) }
+    else { std.json.encode(Command.Move { id, mv: move mv }) }
+}
+
+priv fn execute_command(mut game: Game, side: u32, cmd: Command) -> u32 {
+    let d: [f64; 14] = [0.0; 14]
+    match cmd {
+        .Resign | .Forfeit => { d[0] = 4.0 },
+        .Move { id, mv } | .Queue { id, mv } => {
+            let .Some(order) = mv.order() else { return 8 }
+            d[0] = if cmd is .Move { .. } { 1.0 } else { 2.0 }
+            d[1] = id.to_f64()
+            write_order(mut d, 4, order)
+        },
+        .Trim { id, start, expected } => {
+            if start > 1 || expected.len() > 2 { return 8 }
+            d[0] = 3.0
+            d[1] = id.to_f64()
+            d[2] = start.to_f64()
+            d[3] = expected.len().to_f64()
+            for i in 0..expected.len() {
+                let .Some(order) = expected[i].order() else { return 8 }
+                write_order(mut d, 4 + 5 * i, order)
+            }
+        }
+    }
+    if d[1] > 90.0 || side > 1 { return 8 }
+    command(mut game, side, d)
+}
+
+priv fn rejection(error: u32) -> str {
+    match error {
+        0 => "", FINISHED => "Game over.", COUNTDOWN => "Wait for the start.",
+        COMMITTED => "Piece already committed or its queue is full.", FULL => "Not enough power.",
+        ILLEGAL => "Illegal move.", 6 => "That piece is not yours.",
+        7 => "Queue changed. Refresh and try again.", _ => "Invalid command."
+    }
+}
+
+@export("command")
+pub fn wire_command(mut game: Game, side: u32, bytes: [u8], mut out: [u8]) -> u32 {
+    let cmd = std.json.decode_bytes<Command>(bytes) ?? { return copy_text(mut out, rejection(8)) }
+    copy_text(mut out, rejection(execute_command(mut game, side, cmd)))
+}
+
+@derive(std.Json)
+priv struct WirePiece { side: str, kind: str }
+
+priv fn wire_piece(p: Piece) -> WirePiece { WirePiece { side: side_name(p.side), kind: name(p.kind) } }
+
+priv fn WirePiece.piece(p: WirePiece) -> Option<Piece> {
+    let side = seat_id(p.side)
+    let kind = kind_id(p.kind)
+    if side == 0 || kind == 0 { return .None }
+    .Some(Piece { side: side - 1, kind })
+}
+
+@derive(std.Json)
+priv struct WireUnit {
+    id: u64, piece: WirePiece, anchor: Tile, x: f64, y: f64, speed: f64
+    promotion: str, route: Vec<Tile>, goal: Option<Tile>, queued: Vec<WireMove>
+}
+
+@derive(std.Json)
+priv struct WireEvent {
+    at: u64, tile: Tile, piece: WirePiece
+    @std.Json(raw) kind: str
+}
+
+@derive(std.Json)
+@std.Json(transparent)
+priv struct Raw { @std.Json(raw) json: str }
+
+// v1 uses a heterogeneous [timestamp, side, tile] tuple.
+priv fn failure(f: Vec<Raw>) -> Option<(u64, str, Tile)> {
+    if f.len() != 3 { return .None }
+    let at = std.json.decode<u64>(f[0].json) ?? { return .None }
+    let side = std.json.decode<str>(f[1].json) ?? { return .None }
+    let tile = std.json.decode<Tile>(f[2].json) ?? { return .None }
+    .Some((at, side, tile))
+}
+
+@derive(std.Json)
+priv struct History {
+    moves: Vec<str>, compact_history_index: Option<u64>
+    recent: Vec<WireEvent>, queue_failures: Vec<Vec<Raw>>
+}
+
+priv fn outcome_json(id: u32) -> str {
+    match id {
+        0 => "\"Playing\"",
+        1 => "{\"KingCaptured\":\"White\"}", 2 => "{\"KingCaptured\":\"Black\"}",
+        3 => "{\"Resigned\":\"White\"}", 4 => "{\"Resigned\":\"Black\"}",
+        5 => "{\"Draw\":\"Both kings captured simultaneously\"}",
+        _ => "{\"Draw\":\"3 minutes without a capture or pawn advance\"}"
+    }
+}
+
+priv fn event_json(ev: Event) -> str {
+    match ev.action {
+        ARRIVAL => "\"Arrival\"", CAPTURE => "\"Capture\"", INTERCEPTION => "\"Interception\"",
+        PROMOTION => "\"Promotion\"", _ => "{\"Overpowered\":\"${name(ev.winner)}\"}"
+    }
+}
+
+priv fn WireEvent.event(e: WireEvent) -> Option<Event> {
+    let .Some(piece) = e.piece.piece() else { return .None }
+    let ev = Event { at: e.at, piece, tile: e.tile.hex() }
+    if !ev.tile.on_board() { return .None }
+    ev.action = match e.kind {
+        "\"Arrival\"" => ARRIVAL, "\"Capture\"" => CAPTURE, "\"Interception\"" => INTERCEPTION,
+        "\"Promotion\"" => PROMOTION, _ => {
+            let winner = std.json.Cursor.new(e.kind).str_or("Overpowered", "") ?? ""
+            ev.winner = kind_id(winner)
+            if ev.winner == 0 { return .None }
+            OVERPOWERED
+        }
+    }
+    .Some(ev)
+}
+
+priv fn History.valid(h: History, now: u64) -> bool {
+    if h.moves.len() > 64 || h.recent.len() > 256 || h.queue_failures.len() > 2 { return false }
+    if h.compact_history_index is .Some(i) { if i >= h.moves.len() { return false } }
+    for i in 0..h.moves.len() { if h.moves[i].len() > 128 { return false } }
+    for i in 0..h.recent.len() {
+        let e = h.recent[i]
+        if e.at > now || (i > 0 && h.recent[i-1].at > e.at) || e.event() is .None { return false }
+    }
+    let last: u64 = 0
+    let seat: u32 = 0
+    for i in 0..h.queue_failures.len() {
+        let .Some((at, side, tile)) = failure(h.queue_failures[i]) else { return false }
+        if at > now || at < last || seat_id(side) == 0 || seat_id(side) == seat || !tile.hex().on_board() { return false }
+        last = at
+        seat = seat_id(side)
+    }
+    true
+}
+
+priv fn WireUnit.unit(w: WireUnit) -> Option<Unit> {
+    let .Some(piece) = w.piece.piece() else { return .None }
+    let u = Unit { id: w.id, piece, anchor: w.anchor.hex(), pos: Point { x: w.x, y: w.y },
+        speed: w.speed, promotion: kind_id(w.promotion), queued: w.queued.len().to_u32() }
+    if u.id >= 91 || !u.anchor.on_board() || w.x.abs() > 16.0 || w.y.abs() > 16.0 ||
+        w.speed < 0.0 || w.speed > 10.0 || u.promotion < KNIGHT || u.promotion > QUEEN ||
+        w.route.len() > 10 || u.queued > 2 { return .None }
+    u.route.count = w.route.len()
+    if u.moving() {
+        let .Some(goal) = w.goal else { return .None }
+        if u.speed == 0.0 || goal != w.route[u.route.count-1] { return .None }
+    } else if w.goal is .Some(_) || u.queued != 0 { return .None }
+    for j in 0..u.route.count {
+        let h = w.route[j].hex()
+        if !h.on_board() { return .None }
+        u.route.tiles[j] = h
+    }
+    for j in 0..w.queued.len() {
+        let .Some(order) = w.queued[j].order() else { return .None }
+        u.queue[j] = order
+    }
+    .Some(u)
+}
+
+// Validate into a fresh game. A failed restore cannot mutate predictions,
+// the authoritative board or a partially restored room.
+priv fn load_game(mut game: Game, s: Checkpoint) -> u32 {
+    let progress = s.last_progress
+    if s.version != 1 || s.now > MAX_SAFE || s.simulated != s.now / STEP * STEP ||
+        progress < START || progress > std.num.max(START, s.simulated) || progress % STEP != 0 ||
+        s.losses.len() != 2 || s.losses[0] > 91 || s.losses[1] > 91 ||
+        s.units.len() > 91 || !s.history.valid(s.now) { return ILLEGAL }
+    let g = Game { now: s.now, progress, history: s.history.moves.len().to_u32(),
+        losses: [s.losses[0], s.losses[1]], count: s.units.len(), outcome: 7 }
+    for i in 0..7 { if s.outcome == outcome_json(i.to_u32()) { g.outcome = i.to_u32() } }
+    if g.outcome == 7 || (g.outcome == 0 && s.simulated >= progress + QUIET) { return ILLEGAL }
+    let spent: [u32; 2] = [0; 2]
+    let occupied = Board {}
+    for i in 0..g.count {
+        let .Some(u) = s.units[i].unit() else { return ILLEGAL }
+        if i > 0 && u.id <= g.units[i-1].id { return ILLEGAL }
+        if u.moving() {
+            let side = u.piece.side.to_u64()
+            spent[side] += power(u.piece.kind)
+            if spent[side] > BUDGET { return FULL }
+        } else {
+            if occupied.at(u.anchor).kind != 0 { return ILLEGAL }
+            occupied.put(u.anchor, u.piece)
+        }
+        g.units[i] = u
+    }
+    game = move g
+    0
+}
+
+@export("restore")
+pub fn restore(mut game: Game, bytes: [u8]) -> u32 {
+    let s = std.json.decode_bytes<Checkpoint>(bytes) ?? { return ILLEGAL }
+    load_game(mut game, s)
+}
+
+priv fn play_events(mut t: Table, recent: Vec<WireEvent>) {
+    // Compare against the previous batch, so simultaneous losses both
+    // play and neither repeats on the next snapshot.
+    let after = t.last_event_ms
+    t.events = 0
+    for i in 0..recent.len() {
+        let .Some(ev) = recent[i].event() else { continue }
+        t.last_event_ms = std.num.max(t.last_event_ms, ev.at)
+        remember(mut t, ev, ev.at > after && ev.at + 350 >= t.snapshot_ms)
+    }
+}
+
+@export("ui_events")
+pub fn events(mut t: Table, bytes: [u8]) {
+    let recent = std.json.decode_bytes<Vec<WireEvent>>(bytes) ?? { return }
+    play_events(mut t, recent)
+}
+
+priv fn update_history(mut h: History, log: Log, now: u64) {
+    let important: Option<u64> = .None
+    for i in 0..log.count {
+        let ev = log.events[i]
+        let tile = tile_of(ev.tile)
+        if ev.action == DROPPED {
+            let side = side_name(ev.piece.side)
+            for j in 0..h.queue_failures.len() {
+                if h.queue_failures[j][1].json == std.json.encode(side) { let _ = h.queue_failures.try_remove(j); break }
+            }
+            h.queue_failures.push([Raw { json: "${ev.at}" }, Raw { json: std.json.encode(side) }, Raw { json: std.json.encode(tile) }])
+            continue
+        }
+        h.recent.push(WireEvent { at: ev.at, tile, piece: wire_piece(ev.piece), kind: event_json(ev) })
+        if ev.action != ARRIVAL { important = .Some(ev.at) }
+        if ev.action != ARRIVAL || important != .Some(ev.at) { h.compact_history_index = .Some(h.moves.len()) }
+        let text = if ev.action == OVERPOWERED { "${side_name(1 - ev.piece.side)} ${event_text(ev)}" }
+            else { event_text(ev) }
+        h.moves.push(move text)
+    }
+    if h.moves.len() > 64 {
+        let skip = h.moves.len() - 64
+        h.moves = h.moves.slice(skip, h.moves.len())
+        if h.compact_history_index is .Some(i) {
+            h.compact_history_index = if i < skip { .None } else { .Some(i - skip) }
+        }
+    }
+    let start: u64 = 0
+    while start < h.recent.len() && (h.recent.len() - start > 256 || h.recent[start].at + 2500 <= now) { start += 1 }
+    if start > 0 { h.recent = h.recent.slice(start, h.recent.len()) }
+    while !h.queue_failures.is_empty() {
+        let .Some((at, _, _)) = failure(h.queue_failures[0]) else { break }
+        if at + 1000 > now { break }
+        let _ = h.queue_failures.try_remove(0)
+    }
+}
+
+priv fn wire_unit(u: Unit) -> WireUnit {
+    let w = WireUnit { id: u.id, piece: wire_piece(u.piece), anchor: tile_of(u.anchor),
+        x: u.pos.x, y: u.pos.y, speed: u.speed, promotion: name(u.promotion), route: [], goal: .None, queued: [] }
+    if u.moving() { w.goal = .Some(tile_of(u.route.goal())) }
+    for i in 0..u.route.count { w.route.push(tile_of(u.route.tiles[i])) }
+    for i in 0..u.queued.to_u64() { w.queued.push(wire_move(u.queue[i])) }
+    w
+}
+
+priv fn private_view(s: Checkpoint, owner: str) -> str {
+    let view = s.clone()
+    for i in 0..view.units.len() {
+        let w = s.units[i]
+        if w.piece.side == owner { continue }
+        view.units[i].queued.clear()
+        let .Some(piece) = w.piece.piece() else { continue }
+        if w.goal is .Some(goal) { if piece.promotes(goal.hex()) { continue } }
+        view.units[i].promotion = name(QUEEN)
+    }
+    for i in 0..view.history.queue_failures.len() {
+        if view.history.queue_failures[i][1].json != std.json.encode(owner) { let _ = view.history.queue_failures.try_remove(i); break }
+    }
+    std.json.encode(view)
+}
+
+priv fn checkpoint(game: Game, move history: History) -> Checkpoint {
+    let s = Checkpoint { version: 1, now: game.now, simulated: game.now / STEP * STEP,
+        last_progress: game.progress, outcome: outcome_json(game.outcome),
+        losses: [game.losses[0], game.losses[1]], units: [], history: move history }
+    for i in 0..game.count {
+        let u = game.units[i]
+        if u.piece.kind == 0 { continue }
+        s.units.push(wire_unit(u))
+    }
+    s
+}
+
+priv fn in_motion(game: Game) -> bool {
+    if game.outcome != 0 { return false }
+    for i in 0..game.count {
+        if game.units[i].piece.kind != 0 && game.units[i].moving() { return true }
+    }
+    false
+}
+
+priv fn empty_history() -> History {
+    History { moves: [], compact_history_index: .None, recent: [], queue_failures: [] }
+}
+
+@export("snapshot")
+pub fn snapshot(game: Game, log: Log, previous: [u8], mut out: [u8]) -> u32 {
+    let history = if previous.is_empty() { empty_history() }
+        else { std.json.decode_bytes<History>(previous) ?? { return 0 } }
+    if !history.valid(game.now) { return 0 }
+    update_history(mut history, log, game.now)
+    let s = checkpoint(game, move history)
+    let finished = game.outcome != 0
+    let moving = in_motion(game)
+    let white = private_view(s, "White")
+    let black = private_view(s, "Black")
+    let json = "{\"state\":${std.json.encode(s)},\"views\":{\"White\":$white,\"Black\":$black},\"now\":${game.now},\"finished\":$finished,\"moving\":$moving}"
+    if json.len() > out.len() { return 0 }
+    copy_text(mut out, json)
+}
+
+@derive(std.Json)
+priv struct Checkpoint {
+    version: u32, now: u64, simulated: u64, last_progress: u64
+    @std.Json(raw) outcome: str
+    losses: Vec<u32>, units: Vec<WireUnit>
+    @std.Json(flatten) history: History
+}

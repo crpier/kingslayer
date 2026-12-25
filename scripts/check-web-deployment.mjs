@@ -6,7 +6,8 @@ import { readFile } from 'node:fs/promises';
 const base = new URL(process.argv[2] || 'https://chess3.crispier.me/');
 assert.equal(base.protocol, 'https:', 'Deployment checks require HTTPS');
 if (!base.pathname.endsWith('/')) base.pathname += '/';
-const files = ['index.html', 'host.js', 'online.js', 'chess3.js', 'chess3.wasm', 'codec.js',
+const files = ['index.html', 'online.js', 'chess3.js', 'chess3.wasm', 'codec.js',
+  'interface.js', 'interface.wasm',
   'pieces.png', 'buttons.png', 'scenery.png', 'title.webp', 'BodoniModa.ttf', 'IBMPlexMono-Medium.ttf',
   'AdwaitaSans-Regular.ttf', 'LiberationSerif-Bold.ttf', 'font-license.txt'];
 const assets = [];

@@ -9,10 +9,11 @@ import { frames } from './rendered-frames.mjs';
 const root = new URL('../target/web/', import.meta.url);
 const assets = new Map(await Promise.all([
   ['/', 'index.html', 'text/html'],
-  ['/host.js', 'host.js', 'text/javascript'],
   ['/online.js', 'online.js', 'text/javascript'],
   ['/chess3.js', 'chess3.js', 'text/javascript'],
   ['/chess3.wasm', 'chess3.wasm', 'application/wasm'],
+  ['/interface.wasm', 'interface.wasm', 'application/wasm'],
+  ['/interface.js', 'interface.js', 'text/javascript'],
   ['/codec.js', 'codec.js', 'text/javascript'],
   ...['pieces.png', 'buttons.png', 'scenery.png'].map(file => [`/${file}`, file, 'image/png']),
   ['/title.webp', 'title.webp', 'image/webp'],

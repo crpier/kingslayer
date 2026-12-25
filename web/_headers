@@ -9,3 +9,6 @@
 
 /chess3.wasm
   Content-Type: application/wasm
+
+/interface.wasm
+  Content-Type: application/wasm

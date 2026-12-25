@@ -1,0 +1,19 @@
+namespace desktop
+
+test "Xlib event buffer and prefixes match the 64-bit Linux ABI" {
+    assert std.mem.size_of<Event>() == 192
+    assert std.mem.align_of<Event>() == 8
+    assert std.mem.size_of<Header>() == 40
+    assert std.mem.size_of<Input>() == 88
+    assert std.mem.size_of<Configure>() == 64
+    assert std.mem.size_of<Message>() == 96
+}
+
+test "X11 keysyms map to the shared controls and ignore unrelated keys" {
+    assert keycode(0x61) == 65 && keycode(0x7a) == 90
+    assert keycode(0x31) == 49 && keycode(0x34) == 52 && keycode(0x35) == 0
+    assert keycode(0xff08) == 8 && keycode(0xff0d) == 13 && keycode(0xff1b) == 27
+    assert keycode(32) == 32 && keycode(44) == 188 && keycode(46) == 190
+    for i in 0..4 { assert keycode(0xff51 + i) == 37 + i.to_u32() }
+    assert keycode(0xffc7) == 0 && keycode(0xffe1) == 0
+}

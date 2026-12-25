@@ -2,11 +2,10 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export PATH="$PATH:$HOME/.blood/bin"
+if [[ $(uname -s) != Linux || $(getconf LONG_BIT) != 64 ]]; then
+  echo 'The X11 bindings require 64-bit Linux.' >&2
+  exit 2
+fi
 mkdir -p target/native
-(
-  cd engine
-  blood build chess --release --emit staticlib --emit-header ../target/native/chess.h -o ../target/native/libchess.a
-)
-pkg-config --exists cairo-xlib cairo-ft freetype2 x11
-${CC:-cc} -O2 -Wall -Wextra -std=c11 -Itarget/native native/window.c target/native/libchess.a \
-  $(pkg-config --cflags --libs cairo-xlib cairo-ft freetype2 x11) -lm -pthread -ldl -o target/native/chess3
+cd native
+blood build desktop.main --release -o ../target/native/chess3

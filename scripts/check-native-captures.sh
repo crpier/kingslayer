@@ -34,7 +34,7 @@ text() {
   dimensions="$(magick identify -format '%w %h' "$png")" || return 1
   read -r width height <<< "$dimensions"
   cx=$((width / 2)); cy=$((height / 2))
-  # Logical-pixel anchors from desktop.rs. Crop the power text before the
+  # Logical-pixel anchors from desktop() in engine/hud.blood. Crop the power text before the
   # six pips, and isolate the landing row from Lost/King threatened.
   case "$region" in
     clock) crop="53x24+$((width - 80))+68" ;;
@@ -93,7 +93,9 @@ text() {
     guide-q) crop="159x22+$((cx + 187))+$((cy + 197))" ;;
     confirmation) crop="484x46+$((cx - 242))+$(((height - 299) / 2 + 88))" ;;
     menu) crop="300x43+$((cx - 254))+$((cy - 226))" ;;
-    menu-mode) crop="380x21+$((cx - 254))+$((cy - 180))"; scale=550%; level='15%,75%' ;;
+    menu-mode)
+      crop="380x21+$((cx - 254))+$((cy - 180))"; scale="${variant:-550%}"; level='15%,75%'
+      if [[ -n "$variant" ]]; then ocr+="-retry-${variant%\%}"; fi ;;
     # The promotion row is on an opaque panel. Keep its separator antialiased.
     promotion) crop="225x23+$((cx - 254))+$((cy - 43))"; level='0%,100%' ;;
     small-title|small-detail)
@@ -172,9 +174,9 @@ match() {
   local actual retry orient="${4:-normal}"
   actual="$(text "$1" "$2" "$orient")" || fail "$1/$2 could not read OCR"
   if [[ "$actual" =~ $3 ]]; then return 0; fi
-  if [[ "$2" = *-landing || "$2" = *-power ]]; then
-    # Retry the same crop at a different scale, still requiring the full
-    # label and exact power or a positive landing ETA.
+  if [[ "$2" = *-landing || "$2" = *-power || "$2" = menu-mode ]]; then
+    # Retry the same crop at a different scale, with the same assertion.
+    # At 550% Tesseract occasionally reads the menu separator as "[/".
     retry="$(text "$1" "$2" "$orient" 400%)" || fail "$1/$2 could not retry OCR"
     if [[ "$retry" =~ $3 ]]; then return 0; fi
     fail "$1/$2 expected $3; OCR: $actual; retry: $retry"

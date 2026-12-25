@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { allowedOrigin, readCreateToken, tokenHash } from "./http.js";
+import { readFileSync } from "node:fs";
+import { readCreateToken, routeRequest, tokenHash } from "./http.js";
+import { requestPolicy } from "../../web/codec.js";
 import { Room } from "./room.js";
 
 const ROOM = "d".repeat(32);
@@ -15,39 +17,15 @@ class Socket {
   serializeAttachment(value) { this.attachment = structuredClone(value); }
   deserializeAttachment() { return structuredClone(this.attachment); }
   send(text) { this.frames.push(JSON.parse(text)); }
-  close() { this.readyState = 3; }
+  close(code, reason) { this.readyState = 3; this.code = code; this.reason = reason; }
   get state() { return this.frames.findLast((frame) => frame.type === "state"); }
   get errors() { return this.frames.filter((frame) => frame.type === "error"); }
 }
 
-// A deterministic engine double isolates room behavior from Rust move legality.
-function createEngine() {
-  return {
-    step({ state, ms, side, command }) {
-      const next = structuredClone(state ?? { now: 0, outcome: "Playing", order: null, landAt: 0 });
-      next.now += ms;
-      let error = null;
-      if (command?.op === "move") {
-        if (next.now < 3000) error = "Countdown is still running.";
-        else {
-          next.order = { actor: side, id: command.id };
-          next.landAt = next.now + 190;
-        }
-      }
-      if (["resign", "forfeit"].includes(command?.op)) {
-        next.outcome = { Resigned: side === "White" ? "Black" : "White" };
-      }
-      const views = Object.fromEntries(["White", "Black"].map((seat) => [seat, {
-        now: next.now, outcome: next.outcome,
-        order: next.order?.actor === seat ? next.order : null,
-      }]));
-      return {
-        state: next, views, now: next.now, finished: next.outcome !== "Playing",
-        moving: next.now < next.landAt, error,
-      };
-    },
-  };
-}
+// Exercise the production room and simulation with a deterministic host clock.
+const module = new WebAssembly.Module(readFileSync(new URL("../../target/chess3.wasm", import.meta.url)));
+const pawn = (r = 4) => ({ op: r === 4 ? "move" : "queue", id: 18,
+  mv: { from: { q: 0, r }, to: { q: 0, r: r - 1 }, promotion: null } });
 
 async function fixture({ start = false } = {}) {
   const sockets = [];
@@ -74,14 +52,15 @@ async function fixture({ start = false } = {}) {
     setTimeout(callback, ms) { timers.set(++nextTimer, { callback, at: now + ms }); return nextTimer; },
     clearTimeout(timer) { timers.delete(timer); },
   };
-  let room = new Room(ctx, createEngine, clock);
-  assert.equal(await room.create(ROOM, await tokenHash(WHITE)), true);
+  let room = new Room(ctx, module, clock);
+  assert.equal(await room.create(ROOM, await tokenHash(WHITE)), 201);
 
   const rig = {
-    db,
+    db, storage,
     get room() { return room; },
     get ticks() { return timers.size; },
-    wake() { timers.clear(); room = new Room(ctx, createEngine, clock); },
+    get scheduled() { return timers.values().next().value; },
+    wake() { timers.clear(); room = new Room(ctx, module, clock); },
     jump(ms) { now += ms; },
     async tick(ms) {
       now += ms;
@@ -119,6 +98,39 @@ async function fixture({ start = false } = {}) {
 
 const cmd = (rig, socket, seq, command, round = 1) => rig.send(socket, "command", { seq, round, command });
 
+test("disconnect replies echo usable close codes and omit reserved codes and reasons", async () => {
+  const rig = await fixture();
+  for (const code of [1000, 1005, 1006, 1015, 4000, undefined]) {
+    const socket = await rig.open();
+    await rig.room.disconnected(socket, code, "closing");
+    const echo = code === 1000 || code === 4000;
+    assert.equal(socket.readyState, 3);
+    assert.equal(socket.code, echo ? code : undefined);
+    assert.equal(socket.reason, echo ? "closing" : undefined);
+    assert.equal(socket.attachment, null);
+  }
+});
+
+test("a cancelled tick cannot advance a resumed round or replace its new deadline", async () => {
+  const rig = await fixture({ start: true });
+  const cancelled = rig.scheduled;
+  await rig.send(rig.white, "pause");
+  await rig.send(rig.black, "pause");
+  assert.equal(rig.ticks, 0);
+  rig.jump(1000);
+  await rig.send(rig.white, "resume");
+  const current = rig.scheduled;
+  assert.notEqual(current.at, cancelled.at);
+  const count = rig.white.frames.length;
+  rig.jump(1200);
+  cancelled.callback();
+  await rig.room.tail;
+  assert.equal(rig.scheduled, current);
+  assert.equal(rig.white.frames.length, count);
+  await rig.tick(0);
+  assert.equal(rig.white.state.view.now, 1200);
+});
+
 test("hello gates disclosure, serializes the Black claim, and persists only hashed tokens", async () => {
   const rig = await fixture();
   const white = await rig.open(WHITE);
@@ -145,8 +157,8 @@ test("commands ack immediately; ambient ticks use elapsed time and accelerate at
   assert.equal(white.state.view.now, 1810);
   assert.equal(rig.db.puts, before);
   const blackFrames = black.frames.length;
-  await cmd(rig, white, 1, { op: "move", id: 3 });
-  assert.match(white.errors.at(-1).message, /countdown/i);
+  await cmd(rig, white, 1, pawn());
+  assert.match(white.errors.at(-1).message, /wait for the start/i);
   assert.equal(white.state.ack, 1);
   assert.equal(black.frames.length, blackFrames);
   await rig.tick(1000);
@@ -158,11 +170,12 @@ test("commands ack immediately; ambient ticks use elapsed time and accelerate at
   await cmd(rig, white, 2, { op: "forfeit" });
   assert.match(white.errors.at(-1).message, /invalid/i);
   assert.equal(white.state.ack, 2);
-  await cmd(rig, white, 3, { op: "move", id: 4, side: "Black", ms: 14_000 });
+  await rig.send(white, "command", { round: 1, seq: 3, command: pawn(), side: "Black", ms: 14_000 });
   assert.equal(white.state.ack, 3);
   assert.equal(black.state.ack, 0);
-  assert.deepEqual(white.state.view.order, { actor: "White", id: 4 });
-  assert.equal(black.state.view.order, null);
+  assert.deepEqual(white.state.view.units[18].goal, pawn().mv.to);
+  assert.equal(white.state.view.units[18].piece.side, "White");
+  assert.deepEqual(black.state.view.units[18].queued, []);
   assert.equal(black.state.view.now, 3000);
   const afterCommand = rig.db.puts;
   await rig.tick(139);
@@ -216,10 +229,13 @@ test("checkpoint and grace alarm survive wake; rematch resets views but not sock
   const rig = await fixture({ start: true });
   const { white, black } = rig;
   await rig.tick(3300);
-  await cmd(rig, white, 1, { op: "move", id: 18 });
+  await cmd(rig, white, 1, pawn());
+  await cmd(rig, white, 2, pawn(3));
+  assert.deepEqual(white.state.view.units[18].queued, [pawn(3).mv]);
+  assert.deepEqual(black.state.view.units[18].queued, []);
   await rig.disconnect(black);
   const frozen = white.state.view.now;
-  assert.equal(white.state.ack, 1);
+  assert.equal(white.state.ack, 2);
   assert.equal(white.state.phase, "reconnecting");
   assert.equal(rig.ticks, 0);
   rig.wake();
@@ -228,16 +244,16 @@ test("checkpoint and grace alarm survive wake; rematch resets views but not sock
   assert.equal(white.state.forfeit, "Black");
   assert.deepEqual(white.state.view.outcome, { Resigned: "White" });
   assert.equal(white.state.view.now, frozen);
-  assert.deepEqual(white.state.view.order, { actor: "White", id: 18 });
+  assert.deepEqual(white.state.view.units[18].queued, []);
   const returned = await rig.open(BLACK);
   await rig.send(white, "rematch");
   await rig.send(returned, "rematch");
   assert.deepEqual(white.state.rematch, { White: false, Black: false });
   assert.equal(white.state.round, 2);
-  assert.equal(white.state.ack, 1);
+  assert.equal(white.state.ack, 2);
   assert.equal(white.state.forfeit, null);
   assert.equal(white.state.view.now, 0);
-  await cmd(rig, white, 2, { op: "resign" }, 1);
+  await cmd(rig, white, 3, { op: "resign" }, 1);
   assert.match(white.errors.at(-1).message, /round/i);
   await rig.send(white, "leave");
   assert.equal(returned.state.phase, "finished");
@@ -270,6 +286,30 @@ test("a fourth disconnect in the same round forfeits; close is not an explicit l
   assert.match(guest.errors.at(-1).message, /host closed/i);
 });
 
+test("a hibernating room restores private plans and publishes only the authenticated view", async () => {
+  const rig = await fixture({ start: true });
+  await rig.tick(3100);
+  await cmd(rig, rig.white, 1, pawn());
+  await cmd(rig, rig.white, 2, pawn(3));
+  await rig.send(rig.white, "pause");
+  await rig.send(rig.black, "pause");
+  assert.deepEqual(rig.db.room.checkpoint.units[18].queued, [pawn(3).mv]);
+  rig.wake();
+  await rig.send(rig.black, "resume");
+  assert.equal(rig.white.state.phase, "playing");
+  assert.equal(rig.white.state.ack, 2);
+  assert.deepEqual(rig.white.state.view.units[18].queued, [pawn(3).mv]);
+  assert.deepEqual(rig.black.state.view.units[18].queued, []);
+  await cmd(rig, rig.white, 3, { op: "resign", side: "Black", ms: 14_000 });
+  assert.match(rig.white.errors.at(-1).message, /invalid/i);
+  assert.equal(rig.white.state.view.now, 3100);
+  assert.equal(rig.white.state.phase, "playing");
+  await rig.tick(2400);
+  for (const socket of [rig.white, rig.black]) {
+    assert.deepEqual(socket.state.view.units[18].anchor, { q: 0, r: 2 });
+  }
+});
+
 test("pending authentication and inactive lobbies expire without periodic ticks", async () => {
   const rig = await fixture();
   const pending = await rig.open();
@@ -281,6 +321,70 @@ test("pending authentication and inactive lobbies expire without periodic ticks"
   await rig.alarm(20 * 60_000 - 5000);
   assert.equal(rig.db.room, undefined);
   assert.equal(rig.db.alarmAt, null);
+});
+
+test("pending slots and staggered hello alarms survive hibernation", async () => {
+  const rig = await fixture();
+  const first = await rig.open(null, "A");
+  rig.jump(1000);
+  const rest = [];
+  for (const ip of ["A", "B", "C"]) {
+    for (let i = ip === "A" ? 1 : 0; i < 4; i++) rest.push(await rig.open(null, ip));
+  }
+  rig.wake();
+  assert.equal(await rig.room.open(new Socket(), "D"), 429);
+  await rig.alarm(4000);
+  assert.equal(first.code, 1008);
+  assert.equal(rig.db.alarmAt, 1_006_000);
+  const white = await rig.open(WHITE, "A");
+  assert.equal(white.state.side, "White");
+  await rig.alarm(1000);
+  assert.ok(rest.every(s => s.code === 1008 && !s.state));
+  assert.equal(white.readyState, 1);
+});
+
+test("a v1 attachment without an IP restores credit and releases Black on explicit leave", async () => {
+  const rig = await fixture();
+  const white = await rig.open(WHITE);
+  const black = await rig.open(BLACK);
+  delete white.attachment.ip;
+  delete black.attachment.ip;
+  rig.wake();
+  await rig.send(black, "leave");
+  assert.equal(black.code, 1000);
+  assert.equal(rig.db.room.hashes.Black, null);
+  assert.equal(white.state.connected.Black, false);
+  const guest = await rig.open(STRANGER);
+  assert.equal(guest.state.side, "Black");
+  assert.equal(rig.db.room.hashes.Black, await tokenHash(STRANGER));
+  for (let i = 0; i < 9; i++) await rig.send(white, "ping", { nonce: i });
+  rig.jump(125);
+  await rig.send(white, "ping", { nonce: 9 });
+  assert.equal(white.frames.at(-1).nonce, 9);
+  await rig.send(white, "ping", { nonce: 10 });
+  assert.equal(white.code, 1008);
+});
+
+test("private state and acknowledgements wait for durable writes", async () => {
+  const rig = await fixture({ start: true });
+  await rig.tick(3100);
+  const counts = [rig.white.frames.length, rig.black.frames.length];
+  const put = rig.storage.put;
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  rig.storage.put = async (...args) => { entered.resolve(); await release.promise; return put(...args); };
+  const move = cmd(rig, rig.white, 1, pawn());
+  await entered.promise;
+  assert.deepEqual([rig.white.frames.length, rig.black.frames.length], counts);
+  assert.equal(rig.white.attachment.ack, 0);
+  release.resolve();
+  await move;
+  assert.equal(rig.white.state.ack, 1);
+  assert.equal(rig.white.attachment.ack, 1);
+  rig.storage.put = async () => { throw Error("Write failed"); };
+  await assert.rejects(cmd(rig, rig.white, 2, pawn(3)), /Write failed/);
+  assert.equal(rig.white.state.ack, 1);
+  assert.equal(rig.white.attachment.ack, 1);
+  assert.deepEqual(rig.db.room.checkpoint.units[18].queued, []);
 });
 
 test("hostile frames and per-IP pending connections are bounded", async () => {
@@ -313,6 +417,9 @@ test("the playing watchdog recovers missing sockets without playing through down
 });
 
 test("origin allowlist and streamed create-body guard", async () => {
+  const policy = requestPolicy(module);
+  const allowedOrigin = origin => policy({ endpoint: true, method: "POST", origin: origin ?? "",
+    query: false, count: 0, room: "", upgrade: false }).status === 0;
   for (const origin of ["https://kingslayer.crispier.me", "https://chess3.crispier.me", "https://chess3-cea.pages.dev", "https://preview.chess3-cea.pages.dev", "http://localhost:8787", "http://127.0.0.1:8787"]) {
     assert.equal(allowedOrigin(origin), true);
   }
@@ -322,8 +429,54 @@ test("origin allowlist and streamed create-body guard", async () => {
   const post = (body, contentType = "application/json") => new Request("https://chess3.crispier.me/api/online", {
     method: "POST", headers: { "Content-Type": contentType }, body,
   });
-  assert.equal(await readCreateToken(post(JSON.stringify({ token: WHITE }), "application/json; charset=utf-8")), WHITE);
-  await assert.rejects(readCreateToken(post(JSON.stringify({ token: WHITE.toUpperCase() }))), { status: 400 });
-  await assert.rejects(readCreateToken(post(JSON.stringify({ token: WHITE }), "text/plain")), { status: 415 });
-  await assert.rejects(readCreateToken(post(" ".repeat(300))), { status: 413 });
+  const read = request => readCreateToken(policy, request);
+  assert.equal((await read(post(JSON.stringify({ token: WHITE }), "application/json; charset=utf-8"))).token, WHITE);
+  assert.equal((await read(post(JSON.stringify({ token: WHITE.toUpperCase() })))).status, 400);
+  assert.equal((await read(post(JSON.stringify({ token: WHITE }), "text/plain"))).status, 415);
+  assert.equal((await read(post(" ".repeat(300)))).status, 413);
+  assert.equal((await read(post(new Uint8Array([0xff])))).status, 400);
+  const large = post("{}");
+  large.headers.set("Content-Length", "257");
+  assert.equal((await read(large)).status, 413);
+  assert.equal(large.bodyUsed, false);
+  const broken = post("{}");
+  await broken.text();
+  assert.equal((await read(broken)).status, 400);
+});
+
+test("Blood bounds room creation retries and selects public response headers", async () => {
+  const policy = requestPolicy(module);
+  const response = (result, attempt) => policy({ stage: "created", room: ROOM, result, attempt });
+  assert.equal(response(409, 1).attempt, 2);
+  assert.equal(response(409, 2).attempt, 3);
+  assert.equal(response(409, 3).status, 503);
+  assert.equal(response(500, 1).status, 503);
+  assert.equal(response(201, 3).room, ROOM);
+  assert.equal(response(201, 1).headers["Cache-Control"], "no-store");
+  for (const [method, backoff] of [["GET", "10"], ["POST", "60"]]) {
+    const limited = policy({ stage: "limited", method });
+    assert.equal(limited.status, 429);
+    assert.equal(limited.headers["Retry-After"], backoff);
+  }
+  const { room } = await fixture();
+  assert.equal(await room.create(ROOM, "bad"), 400);
+  assert.equal(await room.create(ROOM, await tokenHash(WHITE)), 409);
+});
+
+test("the public endpoint selects a limit only after validating the exact origin, method and query", () => {
+  const policy = requestPolicy(module);
+  const site = "https://preview.chess3-cea.pages.dev";
+  const route = (method, query, origin = site, upgrade = true) => routeRequest(policy,
+    new Request(`${site}/api/online${query}`, { method, headers: { Origin: origin, Upgrade: upgrade ? "WebSocket" : "" } }));
+  const query = `?room=${ROOM}`;
+  assert.equal(route("POST", "").limit, "CREATE_LIMIT");
+  assert.equal(route("GET", query).limit, "CONNECT_LIMIT");
+  assert.equal(route("GET", query).room, ROOM);
+  assert.equal(route("POST", query).status, 400);
+  assert.equal(route("PUT", "").status, 405);
+  assert.equal(route("GET", query, site, false).status, 426);
+  assert.equal(route("GET", query, "https://kingslayer.crispier.me").status, 403);
+  for (const bad of [query.toUpperCase(), `${query}&room=${ROOM}`, `${query}&extra`, `?room=${"g".repeat(32)}`]) {
+    assert.equal(route("GET", bad).status, 400);
+  }
 });

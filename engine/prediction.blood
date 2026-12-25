@@ -1,0 +1,71 @@
+namespace chess
+
+// Orders appear immediately on the local board. Only the first outstanding
+// order can be on the wire; the next one may depend on its acceptance.
+@repr(C)
+pub struct Outbox {
+    orders: [[f64; 14]; 16] = [[0.0; 14]; 16]
+    count: u64 = 0
+    sent: u64 = 0
+    ack: u64 = 0
+}
+
+priv fn Outbox.discard(mut q: Outbox) {
+    q.sent = 0
+    q.count = 0
+}
+
+priv fn predict(mut q: Outbox, mut g: Game, side: u32, data: [f64]) -> u32 {
+    if q.count == q.orders.len() { return COMMITTED }
+    let error = command(mut g, side, data)
+    if error != 0 { return error }
+    for i in 0..14 { q.orders[q.count][i] = data[i] }
+    q.count += 1
+    0
+}
+
+// A zero sequence means the socket could not send or input was interrupted.
+// The browser restores the last authoritative view in either case.
+@export("ui_sent")
+pub fn table_sent(mut t: Table, seq: f64) { sent(mut t, seq) }
+
+pub fn sent(mut t: Table, seq: f64) {
+    if seq == 0.0 { t.outbox.discard() }
+    else { t.outbox.sent = seq.to_u64() }
+}
+
+priv fn replay(mut q: Outbox, mut g: Game, side: u32, ack: u64, blocked: bool) {
+    if blocked || ack < q.ack { q.discard() }
+    q.ack = ack
+    let first: u64 = 0
+    if q.sent != 0 && q.sent <= ack {
+        first = 1
+        q.sent = 0
+    }
+    let kept: u64 = 0
+    for i in first..q.count {
+        let order = q.orders[i]
+        // Even if a newer position makes an in-flight command illegal,
+        // wait for its ack. Never send dependent moves out of sequence.
+        let valid = command(mut g, side, order) == 0
+        if valid || (i == 0 && q.sent != 0) {
+            q.orders[kept] = order
+            kept += 1
+        }
+    }
+    q.count = kept
+}
+
+// Called with a fresh server position after restoring a v1 view. Return
+// one if a newly eligible command is ready for the browser to transmit.
+@export("ui_reconcile")
+pub fn table_reconcile(mut t: Table, mut g: Game, mut data: [f64], ack: f64, blocked: u32) -> u32 {
+    reconcile(mut t, mut g, mut data, ack, blocked)
+}
+
+pub fn reconcile(mut t: Table, mut g: Game, mut data: [f64], ack: f64, blocked: u32) -> u32 {
+    replay(mut t.outbox, mut g, t.side, ack.to_u64(), blocked != 0 || t.paused != 0 || g.outcome != 0)
+    if t.outbox.count == 0 || t.outbox.sent != 0 { return 0 }
+    for i in 0..14 { data[i] = t.outbox.orders[0][i] }
+    1
+}

@@ -1,0 +1,324 @@
+namespace chess
+
+// One live instance per Durable Object. The host supplies only digests,
+// never the credentials in the create request or hello.
+priv struct Server {
+    room: str, round: Round = Round {}, game: Game = Game {}
+    history: History = empty_history(), forfeit: u32 = 0
+    broadcast: u64 = 0, saved: u64 = 0, recovering: bool = false
+    hashes: Hashes = Hashes { white: "", black: .None }, peers: Vec<Peer> = []
+    // Runtime scheduling is reconstructed on wake, outside the v1 record.
+    alarm: u64 = 0, timer: u64 = 0
+}
+
+@derive(std.Json, Copy)
+priv struct Seats {
+    @std.Json(rename: "White") white: Option<u64>
+    @std.Json(rename: "Black") black: Option<u64>
+}
+
+@derive(std.Json)
+priv struct Stored {
+    room: str, hashes: Hashes, phase: str, round: u64, ready: Flags, rematch: Flags
+    pauseBy: Option<str>, forfeit: Option<str>, afterReconnect: Option<str>
+    gracesUsed: Seats, deadlines: Seats
+    expiresAt: Option<u64>, watchAt: Option<u64>, clockAt: Option<u64>
+    checkpoint: Option<Checkpoint>
+}
+
+priv fn flag_pair(mask: u32) -> Flags {
+    Flags { white: (mask & 1) != 0, black: (mask & 2) != 0 }
+}
+
+priv fn phase_name(phase: u32) -> str {
+    match phase {
+        LOBBY => "lobby", PLAYING => "playing", PAUSED => "paused",
+        RECONNECTING => "reconnecting", ENDED => "finished", _ => ""
+    }
+}
+
+priv fn seat_name(id: u32) -> Option<str> {
+    if id == 0 { .None } else { .Some(side_name(id-1)) }
+}
+
+priv fn due_at(n: u64) -> Option<u64> { if n == 0 { .None } else { .Some(n) } }
+
+priv fn store(s: Server, view: Option<Checkpoint>) -> Stored {
+    let r = s.round
+    Stored { room: s.room.clone(), hashes: s.hashes.clone(), phase: phase_name(r.phase), round: r.number,
+        ready: flag_pair(r.ready), rematch: flag_pair(r.rematch), pauseBy: seat_name(r.proposer),
+        forfeit: seat_name(s.forfeit),
+        afterReconnect: if r.resume_phase == 0 { .None } else { .Some(phase_name(r.resume_phase)) },
+        gracesUsed: Seats { white: .Some(r.graces[0].to_u64()), black: .Some(r.graces[1].to_u64()) },
+        deadlines: Seats { white: due_at(r.deadline[0]), black: due_at(r.deadline[1]) },
+        expiresAt: due_at(r.expires), watchAt: due_at(r.watch),
+        clockAt: if r.phase == LOBBY { .None } else { .Some(r.clock) }, checkpoint: view.clone() }
+}
+
+@export("room_open")
+pub fn server_open(bytes: [u8]) -> u64 {
+    if bytes.is_empty() { return std.hot.box_new<Server>(Server { room: "" }) }
+    let restored = std.json.decode_bytes<Restored>(bytes) ?? { return 0 }
+    let d = move restored.record
+    let r = Round {
+        phase: phase_id(d.phase), number: d.round, ready: Flags.mask(d.ready), rematch: Flags.mask(d.rematch),
+        proposer: seat_id(d.pauseBy ?? ""), resume_phase: phase_id(d.afterReconnect ?? ""),
+        graces: [(d.gracesUsed.white ?? 0).to_u32(), (d.gracesUsed.black ?? 0).to_u32()],
+        deadline: [d.deadlines.white ?? 0, d.deadlines.black ?? 0],
+        expires: d.expiresAt ?? 0, watch: d.watchAt ?? 0, clock: d.clockAt ?? 0,
+    }
+    if r.phase == 0 || r.number == 0 || r.number > MAX_SAFE { return 0 }
+    let saved = r.clock
+    let s = Server { room: d.room.clone(), round: move r, forfeit: seat_id(d.forfeit ?? ""), saved, recovering: true,
+        alarm: restored.alarm ?? 0, hashes: move d.hashes, peers: move restored.peers }
+    if d.checkpoint is .Some(view) {
+        if s.round.phase == LOBBY || load_game(mut s.game, view) != 0 { return 0 }
+        s.history = view.history.clone()
+    } else if s.round.phase != LOBBY { return 0 }
+    std.hot.box_new<Server>(move s)
+}
+
+// Host actions and authenticated socket payloads occupy separate fields.
+// Neither the clock nor the sender can be overridden by a client command.
+priv struct Turn {
+    now: u64, connected: u32 = 0, side: u32 = 0, value: str = ""
+}
+
+priv struct Changes {
+    dirty: bool = false, broadcast: bool = false, respond: bool = false
+    error: str = "", leave: bool = false, close: str = ""
+    reply: str = "", ack: Option<u64> = .None
+    status: u32 = 0, attachment: Option<Session> = .None, packets: Vec<Packet> = []
+}
+
+@derive(std.Json)
+priv struct Result {
+    save: Option<Stored>, tick: Option<u64>, alarm: Option<u64>
+    status: u32, closed: bool, attachment: Option<Session>, packets: Vec<Packet>
+    set_alarm: bool = false, set_timer: bool = false
+}
+
+priv fn reject_vote(event: u32) -> str {
+    match event {
+        READY_VOTE => "The lobby is no longer waiting for players.",
+        PAUSE_VOTE => "A pause can only be requested while playing.",
+        RESUME_VOTE => "You have no pause to resume or cancel.",
+        _ => "A rematch is only available after the round ends."
+    }
+}
+
+priv fn change(mut s: Server, mut fx: Changes, e: Turn, event: u32, side: u32) {
+    let effect = transition(mut s.round, event, side, e.connected, e.now)
+    if effect == UNCHANGED { return }
+    if effect == REJECT { fx.error = reject_vote(event); return }
+    fx.dirty = true
+    match effect {
+        SAVE => {},
+        RELEASE_SEAT => { s.hashes.black = .None },
+        EXPIRED => { fx.close = "This room has expired." },
+        CLOSE_LOBBY => { fx.close = "The host closed the lobby." },
+        LAUNCH => {
+            new_game(mut s.game)
+            s.history = empty_history()
+            s.forfeit = 0
+            fx.broadcast = true
+        },
+        FORFEIT_WHITE | FORFEIT_BLACK | SURRENDER => {
+            let loser = if effect == SURRENDER { side } else { effect - FORFEIT_WHITE }
+            if effect != SURRENDER { s.forfeit = loser + 1 }
+            end_game(mut s.game, 4 - loser)
+            finish_round(mut s.round, e.now)
+            fx.broadcast = true
+        },
+        _ => { fx.broadcast = true }
+    }
+}
+
+priv fn advance_room(mut s: Server, mut fx: Changes, e: Turn) {
+    if s.round.phase != PLAYING || e.now <= s.round.clock { return }
+    let log = Log {}
+    step(mut s.game, mut log, (e.now - s.round.clock).to_f64())
+    s.round.clock = e.now
+    update_history(mut s.history, log, s.game.now)
+    if s.game.outcome != 0 { change(mut s, mut fx, e, ROUND_OVER, WHITE) }
+    else if e.now >= s.saved + 10000 { fx.dirty = true }
+}
+
+priv fn server_command(mut s: Server, mut fx: Changes, e: Turn, doc: std.json.Cursor, ack: u64) {
+    fx.respond = true
+    advance_room(mut s, mut fx, e)
+    let seq = doc.u64_or("seq", 0) ?? 0
+    let next = ack + 1
+    if seq != next || seq > MAX_SAFE { fx.error = "Expected command sequence $next."; return }
+    fx.ack = .Some(seq)
+    if (doc.u64_or("round", 0) ?? 0) != s.round.number {
+        fx.error = "This command is for a different round."
+        return
+    }
+    let invalid = "Invalid game command."
+    let body = doc.field("command") ?? { fx.error = invalid; return }
+    let cmd = body.decode<Command>() ?? { fx.error = invalid; return }
+    if cmd is .Forfeit { fx.error = invalid; return }
+    let phase = s.round.phase
+    if phase != PLAYING && !(cmd is .Resign && (phase == PAUSED || phase == RECONNECTING)) {
+        fx.error = "The game is not playing."
+        return
+    }
+    let err = execute_command(mut s.game, e.side, cmd)
+    if err != 0 { fx.error = rejection(err); return }
+    fx.dirty = true
+    fx.broadcast = true
+    if s.game.outcome != 0 { change(mut s, mut fx, e, ROUND_OVER, e.side) }
+}
+
+priv fn handle_message(mut s: Server, mut fx: Changes, e: Turn, ack: u64) {
+    let doc = std.json.Cursor.new(e.value)
+    let tag = doc.str_or("type", "") ?? ""
+    match tag {
+        "command" => server_command(mut s, mut fx, e, doc, ack),
+        "ping" => {
+            let nonce = doc.field("nonce") ?? { fx.error = "Ping requires a nonce."; return }
+            let raw = nonce.raw() ?? { fx.error = "Ping requires a nonce."; return }
+            fx.reply = "{\"type\":\"pong\",\"nonce\":${std.text.from_utf8_lossy(raw)}}"
+        },
+        "leave" => {
+            advance_room(mut s, mut fx, e)
+            change(mut s, mut fx, e, LEAVE_ROOM, e.side)
+            if !fx.close.is_empty() { return }
+            fx.leave = true
+            change(mut s, mut fx, e, DISCONNECT, e.side)
+            fx.broadcast = true
+        },
+        "ready" | "pause" | "resume" | "rematch" => {
+            let vote = match tag {
+                "ready" => READY_VOTE, "pause" => PAUSE_VOTE, "resume" => RESUME_VOTE, _ => REMATCH_VOTE
+            }
+            if s.round.phase == PLAYING && (vote == PAUSE_VOTE ||
+                (vote == RESUME_VOTE && s.round.proposer == e.side + 1)) {
+                advance_room(mut s, mut fx, e)
+                if s.round.phase != PLAYING { return }
+            }
+            change(mut s, mut fx, e, vote, e.side)
+        },
+        _ => { fx.error = "Unknown message type." }
+    }
+}
+
+priv fn maintain(mut s: Server, mut fx: Changes, e: Turn) {
+    change(mut s, mut fx, e, CHECK_TIME, WHITE)
+    if !fx.close.is_empty() { return }
+    if s.recovering {
+        // A restart without live attachments freezes at the stored position.
+        s.recovering = false
+        for side in 0..2 {
+            if (e.connected & (side.to_u32()+1)) == 0 { change(mut s, mut fx, e, DISCONNECT, side.to_u32()) }
+        }
+    }
+}
+
+priv fn next_tick(s: Server, now: u64) -> Option<u64> {
+    if s.round.phase != PLAYING { return .None }
+    let last = if s.broadcast == 0 { now } else { s.broadcast }
+    let at = last + (if in_motion(s.game) { 140 } else { 400 })
+    if s.game.now < START { return .Some(std.num.min(at, s.round.clock + START - s.game.now)) }
+    .Some(at)
+}
+
+priv fn alarm_time(r: Round) -> Option<u64> {
+    let at: u64 = 0
+    for n in [r.expires, r.watch, r.deadline[0], r.deadline[1]] {
+        if n != 0 && (at == 0 || n < at) { at = n }
+    }
+    due_at(at)
+}
+
+@derive(std.Json)
+priv struct Publication {
+    @std.Json(rename: "type") tag: str = "state"
+    v: u32 = 1, room: str, side: str, round: u64, phase: str
+    connected: Flags, ready: Flags, rematch: Flags
+    pauseBy: Option<str>, forfeit: Option<str>, remainingMs: Option<u64>, ack: u64
+    @std.Json(raw) view: str
+}
+
+priv fn publish_seat(s: Server, view: Option<Checkpoint>, e: Turn, side: u32, ack: u64) -> str {
+    let owner = side_name(side)
+    let r = s.round
+    let remaining: Option<u64> = .None
+    if r.phase == RECONNECTING {
+        let at = alarm_time(r) ?? e.now
+        remaining = .Some(std.num.max(at, e.now) - e.now)
+    }
+    let json = if view is .Some(cp) { private_view(cp, owner) } else { "null" }
+    std.json.encode(Publication {
+        room: s.room.clone(), side: move owner, phase: phase_name(r.phase), round: r.number, ack,
+        connected: flag_pair(e.connected), ready: flag_pair(r.ready), rematch: flag_pair(r.rematch),
+        pauseBy: seat_name(r.proposer), forfeit: seat_name(s.forfeit), remainingMs: remaining, view: move json
+    })
+}
+
+priv fn turn(mut s: Server, event: SocketEvent) -> Result {
+    let fx = Changes {}
+    let e = Turn { now: event.now }
+    socket_event(mut s, mut fx, mut e, event)
+    if !fx.close.is_empty() {
+        let message = fx.close.clone()
+        for peer in s.peers { terminate(mut fx, peer.id, message, 4004, "Room closed") }
+        s = Server { room: "" }
+    }
+    if s.room.is_empty() {
+        return Result { save: .None, tick: .None, alarm: .None, closed: !fx.close.is_empty(),
+            status: if event.action == "open" { 404 } else { fx.status }, attachment: .None, packets: move fx.packets }
+    }
+    let view: Option<Checkpoint> = .None
+    if (fx.dirty || fx.broadcast || fx.respond) && s.round.phase != LOBBY {
+        view = .Some(checkpoint(s.game, s.history.clone()))
+    }
+    if fx.broadcast { s.broadcast = s.round.clock }
+    if s.round.phase != PLAYING { s.broadcast = 0 }
+    if fx.dirty { s.saved = s.round.clock }
+    let due = alarm_time(s.round) ?? 0
+    for peer in s.peers {
+        if peer.session.helloBy is .Some(at) {
+            if due == 0 || at < due { due = at }
+        } else if peer.session.side is .Some(owner) {
+            let side = seat_id(owner) - 1
+            if fx.broadcast || (fx.respond && side == e.side) {
+                let text = publish_seat(s, view, e, side, peer.session.ack)
+                fx.packets.push(Packet { id: peer.id, text: move text })
+            }
+        }
+    }
+    Result { save: if fx.dirty { .Some(store(s, view)) } else { .None },
+        tick: next_tick(s, e.now), alarm: due_at(due), status: fx.status, closed: false,
+        attachment: move fx.attachment, packets: move fx.packets }
+}
+
+// A queued callback can outlive a cancellation while the previous turn
+// waits for storage. Ignore it unless it still owns the scheduled deadline.
+// The host supplies the actual alarm on wake and on delivery, since the
+// platform may already have cleared it before entering the callback.
+priv fn process_event(mut s: Server, e: SocketEvent) -> Result {
+    let timer = s.timer
+    let alarm = if e.action == "alarm" { e.alarm ?? 0 } else { s.alarm }
+    if e.action == "tick" && timer != e.timer {
+        return Result { save: .None, alarm: due_at(alarm), tick: due_at(timer),
+            status: 0, closed: false, attachment: .None, packets: [] }
+    }
+    let result = turn(mut s, e)
+    s.timer = result.tick ?? 0
+    s.alarm = result.alarm ?? 0
+    result.set_timer = timer != s.timer || e.action == "tick"
+    result.set_alarm = alarm != s.alarm
+    if e.action == "disconnect" { result.packets.push(close_reply(e)) }
+    result
+}
+
+@export("room_event")
+pub fn server_event(handle: u64, bytes: [u8], mut out: [u8]) -> u32 {
+    let e = std.json.decode_bytes<SocketEvent>(bytes) ?? { return 0 }
+    if e.now > MAX_SAFE { return 0 }
+    let .Some(s) = std.hot.try_box_take<Server>(handle) else { return 0 }
+    defer { std.hot.box_put<Server>(handle, move s) }
+    copy_text(mut out, std.json.encode(process_event(mut s, e)))
+}

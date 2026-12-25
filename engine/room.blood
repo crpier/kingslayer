@@ -1,0 +1,180 @@
+namespace chess
+
+// The Worker supplies wall time; connections.blood resolves the sender.
+// The room clock is independent of the simulation clock, even during a pause.
+priv const LOBBY: u32 = 1
+priv const PLAYING: u32 = 2
+priv const PAUSED: u32 = 3
+priv const RECONNECTING: u32 = 4
+priv const ENDED: u32 = 5
+
+priv const READY_VOTE: u32 = 1
+priv const PAUSE_VOTE: u32 = 2
+priv const RESUME_VOTE: u32 = 3
+priv const REMATCH_VOTE: u32 = 4
+priv const CONNECT: u32 = 5
+priv const DISCONNECT: u32 = 6
+priv const LEAVE_ROOM: u32 = 7
+priv const ROUND_OVER: u32 = 8
+priv const CHECK_TIME: u32 = 9
+
+priv const UNCHANGED: u32 = 0
+priv const SAVE: u32 = 1
+priv const PUBLISH: u32 = 2
+priv const LAUNCH: u32 = 3
+priv const FORFEIT_WHITE: u32 = 4
+priv const FORFEIT_BLACK: u32 = 5
+priv const SURRENDER: u32 = 6
+priv const RELEASE_SEAT: u32 = 7
+priv const CLOSE_LOBBY: u32 = 8
+priv const EXPIRED: u32 = 9
+priv const REJECT: u32 = 10
+
+priv const WATCHDOG_MS: u64 = 60000
+priv const LOBBY_MS: u64 = 1200000
+priv const PAUSED_MS: u64 = 86400000
+priv const FINISHED_MS: u64 = 600000
+priv const GRACE_MS: u64 = 30000
+priv const MAX_GRACES: u32 = 3
+
+// Seat masks: White = 1, Black = 2, both = 3. Zero also means no
+// proposer, no deadline or no phase to restore after a disconnect.
+priv struct Round {
+    phase: u32 = LOBBY, number: u64 = 1
+    ready: u32 = 0, rematch: u32 = 0, proposer: u32 = 0
+    resume_phase: u32 = 0
+    graces: [u32; 2] = [0; 2]
+    deadline: [u64; 2] = [0; 2]
+    expires: u64 = 0, watch: u64 = 0, clock: u64 = 0
+}
+
+priv fn pause_vote(phase: u32, proposer: u32, seat: u32) -> u32 {
+    if phase == PAUSED || (phase == PLAYING && proposer == seat) { return RESUME_VOTE }
+    if phase == PLAYING { return PAUSE_VOTE }
+    0
+}
+
+priv fn play_round(mut r: Round, now: u64) {
+    r.phase = PLAYING
+    r.clock = now
+    r.watch = now + WATCHDOG_MS
+    r.expires = 0
+}
+
+priv fn finish_round(mut r: Round, now: u64) {
+    r.phase = ENDED
+    r.proposer = 0
+    r.resume_phase = 0
+    r.deadline = [0; 2]
+    r.watch = 0
+    r.expires = now + FINISHED_MS
+}
+
+priv fn room_vote(mut r: Round, vote: u32, seat: u32, connected: u32, now: u64) -> u32 {
+    if vote == READY_VOTE {
+        if r.phase != LOBBY { return REJECT }
+        if (r.ready & seat) != 0 { return UNCHANGED }
+        r.ready = r.ready | seat
+        r.expires = now + LOBBY_MS
+        if r.ready != 3 || connected != 3 { return PUBLISH }
+    } else if vote == REMATCH_VOTE {
+        if r.phase != ENDED { return REJECT }
+        if (r.rematch & seat) != 0 { return UNCHANGED }
+        r.rematch = r.rematch | seat
+        if r.rematch != 3 || connected != 3 { return PUBLISH }
+        r.number += 1
+    } else if vote == PAUSE_VOTE {
+        if r.phase != PLAYING { return REJECT }
+        if r.proposer == seat { return UNCHANGED }
+        if r.proposer == 0 { r.proposer = seat }
+        else {
+            r.phase = PAUSED
+            r.watch = 0
+            r.expires = now + PAUSED_MS
+        }
+        return PUBLISH
+    } else {
+        if pause_vote(r.phase, r.proposer, seat) != RESUME_VOTE { return REJECT }
+        r.proposer = 0
+        if r.phase == PAUSED { play_round(mut r, now) }
+        return PUBLISH
+    }
+    // Both seats agreed. A rematch starts with fresh grace allowances.
+    r = Round { number: r.number, ready: 3 }
+    play_round(mut r, now)
+    LAUNCH
+}
+
+priv fn seat_gone(mut r: Round, side: u32, now: u64) -> u32 {
+    let other = 2 - side
+    if r.phase == LOBBY {
+        if (r.ready & (side + 1)) == 0 { return UNCHANGED }
+        r.ready = r.ready & other
+        return SAVE
+    }
+    if r.phase == ENDED {
+        if (r.rematch & (side + 1)) == 0 { return UNCHANGED }
+        r.rematch = r.rematch & other
+        return SAVE
+    }
+    let i = side.to_u64()
+    if r.deadline[i] != 0 { return UNCHANGED }
+    if r.graces[i] >= MAX_GRACES { return FORFEIT_WHITE + side }
+    if r.phase != RECONNECTING {
+        r.resume_phase = r.phase
+        r.phase = RECONNECTING
+        r.watch = 0
+        r.expires = 0
+    }
+    r.graces[i] += 1
+    r.deadline[i] = now + GRACE_MS
+    PUBLISH
+}
+
+priv fn check_time(mut r: Round, now: u64) -> u32 {
+    if r.expires != 0 && now >= r.expires { return EXPIRED }
+    if r.phase == RECONNECTING {
+        // A late alarm can see both deadlines overdue. Earliest loses,
+        // with White first on an exact tie as in the v1 room protocol.
+        let w = r.deadline[0]
+        let b = r.deadline[1]
+        if w != 0 && w <= now && (b == 0 || w <= b) { return FORFEIT_WHITE }
+        if b != 0 && b <= now { return FORFEIT_BLACK }
+    }
+    if r.phase == PLAYING && now >= r.watch {
+        r.watch = now + WATCHDOG_MS
+        return SAVE
+    }
+    UNCHANGED
+}
+
+priv fn transition(mut r: Round, event: u32, side: u32, connected: u32, now: u64) -> u32 {
+    if event == CHECK_TIME { return check_time(mut r, now) }
+    if event == ROUND_OVER {
+        finish_round(mut r, now)
+        return PUBLISH
+    }
+    if event == DISCONNECT { return seat_gone(mut r, side, now) }
+    if event == LEAVE_ROOM {
+        if r.phase == LOBBY {
+            if side == WHITE { return CLOSE_LOBBY }
+            r.expires = now + LOBBY_MS
+            return RELEASE_SEAT
+        }
+        return if r.phase == ENDED { UNCHANGED } else { SURRENDER }
+    }
+    if event == CONNECT {
+        if r.phase == LOBBY { r.expires = now + LOBBY_MS; return SAVE }
+        let i = side.to_u64()
+        if r.phase != RECONNECTING || r.deadline[i] == 0 { return UNCHANGED }
+        r.deadline[i] = 0
+        if connected == 3 {
+            r.phase = r.resume_phase
+            r.resume_phase = 0
+            if r.phase == PLAYING { play_round(mut r, now) }
+            else { r.expires = now + PAUSED_MS }
+        }
+        return SAVE
+    }
+    room_vote(mut r, event, side + 1, connected, now)
+}

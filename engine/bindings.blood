@@ -1,0 +1,76 @@
+namespace chess
+
+// Event registration and interpretation share these operation codes. The
+// host only has to translate browser primitives and execute the response.
+priv const MOUSE: u32 = 1
+priv const TOUCH: u32 = 4
+priv const SHORTCUT: u32 = 8
+priv const KEY: u32 = 9
+priv const CONTEXT: u32 = 10
+priv const RESIZE: u32 = 11
+
+@derive(std.Json)
+priv struct Listener {
+    target: str
+    event: str
+    op: u32 = 0
+    action: str = ""
+    capture: bool = false
+}
+
+priv fn board_listeners() -> Vec<Listener> {
+    let hooks: Vec<Listener> = []
+    for target in ["window", "canvas"] {
+        for event in ["focus", "blur"] {
+            hooks.push(Listener { target: target.clone(), event: event.clone(), action: event.clone() })
+        }
+    }
+    hooks.push(Listener { target: "document", event: "visibilitychange", action: "visibility" })
+    hooks.push(Listener { target: "document", event: "fullscreenchange", action: "fullscreen" })
+    hooks.push(Listener { target: "window", event: "resize", op: RESIZE })
+    for key in ["keydown", "keypress"] {
+        hooks.push(Listener { target: "window", event: key.clone(), op: SHORTCUT, capture: true })
+    }
+    hooks.push(Listener { target: "canvas", event: "keydown", op: KEY })
+    hooks.push(Listener { target: "canvas", event: "contextmenu", op: CONTEXT })
+    let pointer = ["mousedown", "mousemove", "mouseleave", "touchstart", "touchmove", "touchend", "touchcancel"]
+    for i in 0..pointer.len() {
+        hooks.push(Listener { target: "canvas", event: pointer[i].clone(), op: MOUSE + i.to_u32(), capture: true })
+    }
+    hooks
+}
+
+@export("ui_listeners")
+pub fn listeners(mut out: [u8]) -> u32 {
+    copy_text(mut out, std.json.encode(board_listeners()))
+}
+
+priv const PREVENT: u32 = 1
+priv const STOP: u32 = 2
+priv const FOCUS: u32 = 4
+priv const CONTACTS: u32 = 8
+
+// Keyboard shortcuts pass through to the browser. The first pointer
+// press that restores focus consumes its whole gesture, including release.
+@export("ui_input")
+pub fn route_input(mut b: Browser, op: u32, inert: bool, focused: bool, coarse: bool,
+    button: i32, x: f64, y: f64, fingers: u32, key: u32, shortcut: bool, shift: u32, repeat: u32) -> u32 {
+    let consume = PREVENT | STOP
+    if op == RESIZE { clear_inputs(mut b); return 0 }
+    if op == SHORTCUT { return if inert || !focused || shortcut { STOP } else { 0 } }
+    if op == CONTEXT { return PREVENT }
+    if op == KEY { return keyboard_input(mut b, key, shift, repeat) }
+    if inert { return if op == MOUSE || op >= TOUCH { consume } else { 0 } }
+    if op >= MOUSE && op < TOUCH {
+        if mouse_input(mut b, op - MOUSE, button, x, y, focused) { return consume | FOCUS }
+        return 0
+    }
+    if op >= TOUCH && op < SHORTCUT {
+        match touch_route(mut b, op - TOUCH, fingers, focused, coarse) {
+            1 => consume,
+            2 => consume | FOCUS,
+            3 => consume | CONTACTS | ((op - TOUCH) << 4),
+            _ => 0
+        }
+    } else { 0 }
+}

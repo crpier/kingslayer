@@ -1,0 +1,129 @@
+namespace chess
+
+// The browser and the public upgrade endpoint use the same room syntax.
+priv fn room_id(bytes: [u8]) -> bool {
+    bytes.len() == 32 && lower_hex(bytes)
+}
+
+priv fn lower_hex(bytes: [u8]) -> bool {
+    for b in bytes {
+        if !(b >= '0' && b <= '9') && !(b >= 'a' && b <= 'f') { return false }
+    }
+    true
+}
+
+priv fn allowed_origin(origin: str) -> bool {
+    if origin == "https://kingslayer.crispier.me" || origin == "https://chess3.crispier.me" { return true }
+    for local in ["http://localhost:", "http://127.0.0.1:"] {
+        if origin.starts_with(local) {
+            let port: [u8] = origin[local.len()..origin.len()]
+            if port.is_empty() || port.len() > 5 { return false }
+            for b in port { if b < '0' || b > '9' { return false } }
+            return true
+        }
+    }
+    if !origin.starts_with("https://") || !origin.ends_with("chess3-cea.pages.dev") { return false }
+    let prefix: [u8] = origin[8..origin.len() - "chess3-cea.pages.dev".len()]
+    let boundary = true
+    for b in prefix {
+        if b == '.' {
+            if boundary { return false }
+            boundary = true
+        } else {
+            if b != '-' && !(b >= '0' && b <= '9') && !(b >= 'a' && b <= 'z') { return false }
+            boundary = false
+        }
+    }
+    boundary
+}
+
+@derive(std.Json)
+priv struct Request {
+    stage: str = "route"
+    origin: str = "", method: str = "", endpoint: bool = false, upgrade: bool = false
+    query: bool = false, count: u32 = 0, room: str = ""
+    json: bool = false, length: f64 = 0.0, body: bool = false
+    result: u32 = 0, attempt: u32 = 0
+}
+
+@derive(std.Json)
+priv struct Endpoint {
+    status: u32 = 0, message: str = "", limit: str = "", room: str = ""
+    headers: Map<str, str> = Map.new()
+    capacity: u32 = 0, attempt: u32 = 0
+}
+
+priv const CREATE_BYTES: u32 = 256
+
+// Perform the rate-limit check before consuming any bytes. The host checks
+// the streamed length as well: the declared Content-Length can be missing.
+priv fn creation_body(r: Request) -> Endpoint {
+    if !r.json { return Endpoint { status: 415, message: "Expected application/json." } }
+    if r.length > CREATE_BYTES.to_f64() { return oversized_body() }
+    if !r.body { return Endpoint { status: 400, message: "Expected a room creation token." } }
+    Endpoint { capacity: CREATE_BYTES, attempt: 1 }
+}
+
+priv fn oversized_body() -> Endpoint {
+    Endpoint { status: 413, message: "Request body is too large." }
+}
+
+// Only an explicit collision is safe to retry. An ambiguous write could
+// already have created a room, so never retry other failures.
+priv fn creation_result(r: Request) -> Endpoint {
+    if r.result == 201 && room_id(r.room) {
+        return Endpoint { status: 201, room: r.room.clone() }
+    }
+    if r.result == 409 && r.attempt < 3 { return Endpoint { attempt: r.attempt + 1 } }
+    Endpoint { status: 503, message: "Could not create a room. Try again." }
+}
+
+priv fn public_route(r: Request) -> Endpoint {
+    if !r.endpoint { return Endpoint { status: 404, message: "Not found." } }
+    if !allowed_origin(r.origin) { return Endpoint { status: 403, message: "This origin cannot use online play." } }
+    if r.method == "POST" {
+        if r.query { return Endpoint { status: 400, message: "Unexpected query parameters." } }
+        return Endpoint { limit: "CREATE_LIMIT" }
+    }
+    if r.method != "GET" {
+        let reply = Endpoint { status: 405, message: "Method not allowed." }
+        reply.headers.insert("Allow", "GET, POST")
+        return reply
+    }
+    if !r.upgrade { return Endpoint { status: 426, message: "A WebSocket upgrade is required." } }
+    if r.count != 1 || !room_id(r.room) { return Endpoint { status: 400, message: "Invalid room ID." } }
+    Endpoint { limit: "CONNECT_LIMIT", room: r.room.clone() }
+}
+
+priv fn endpoint(r: Request) -> Endpoint {
+    match r.stage {
+        "route" => public_route(r),
+        "limited" => {
+            let create = r.method == "POST"
+            let reply = Endpoint { status: 429, message: if create { "Too many rooms created. Try again shortly." }
+                else { "Too many connections. Try again shortly." } }
+            reply.headers.insert("Retry-After", if create { "60" } else { "10" })
+            reply
+        },
+        "headers" => creation_body(r),
+        "overflow" => oversized_body(),
+        "stream" => Endpoint { status: 400, message: "Could not read the request body." },
+        "syntax" => Endpoint { status: 400, message: "Expected a JSON body." },
+        "invalid" => Endpoint { status: 400, message: "Expected a 64-digit lowercase hexadecimal token." },
+        "created" => creation_result(r),
+        "upgrade" => match r.result {
+            101 => Endpoint { status: 101 },
+            429 => Endpoint { status: 429, message: "Too many pending connections in this room." },
+            _ => Endpoint { status: 404, message: "Room not found or expired." }
+        },
+        _ => Endpoint { status: 404, message: "Not found." }
+    }
+}
+
+@export("room_request")
+pub fn online_request(bytes: [u8], mut out: [u8]) -> u32 {
+    let r = std.json.decode_bytes<Request>(bytes) ?? { return 0 }
+    let response = endpoint(r)
+    response.headers.insert("Cache-Control", "no-store")
+    copy_text(mut out, std.json.encode(response))
+}

@@ -13,6 +13,58 @@ priv fn fixture() -> Game {
     g
 }
 
+test "display reuse checks label bytes and ignores stale commands" {
+    let a = Canvas {}
+    let b = Canvas {}
+    assert std.mem.size_of<Draw>() == 128
+    assert text_offset() == a.items.len().to_u32() * 128
+    label(mut a, CENTER, 0.0, 0.0, 12.0, CREAM, 40.0, "White")
+    label(mut b, CENTER, 0.0, 0.0, 12.0, CREAM, 40.0, "Black")
+    assert changed(a, b) == 1
+    assert a.used == 6 && a.text[5] == 0
+    b.text = a.text
+    b.text[6] = 77
+    b.items[1].size = 1.0
+    assert changed(a, b) == 0
+    b.items[0].geometry[23] = 7.0
+    assert changed(a, b) == 1
+}
+
+test "piece halves share a cut and the brush clip fits the last vertex" {
+    let c = Canvas {}
+    for i in 1..3 {
+        piece_art(mut c, Piece { side: 1, kind: PAWN }, Point {}, 100.0, 0.0, 1.0, i.to_u32())
+    }
+    let top = c.items[0]
+    let bottom = c.items[1]
+    assert top.count == 4 && bottom.count == 4
+    assert top.geometry[0] == 1280.0 && top.geometry[1] == 256.0
+    for i in 10..14 { assert top.geometry[i] == bottom.geometry[i] }
+    assert top.geometry[9] == -50.0 && bottom.geometry[9] == 50.0
+    brush(mut c, Button { w: 240.0, h: 40.0 }, 11, 0.5)
+    let wipe = c.items[2]
+    assert wipe.geometry[2] == 512.0 && wipe.count == 8
+    assert wipe.geometry[22] == 0.0 && wipe.geometry[23] == 46.0
+}
+
+test "board paths and dashes use logical pixels" {
+    let c = Canvas {}
+    let a = Point { x: 10.0, y: 20.0 }
+    let b = Point { x: 110.0, y: 20.0 }
+    hexagon(mut c, a, 8.0, 0.0, BLOOD)
+    assert c.items[0].count == 6
+    assert c.items[0].geometry[8] == 18.0 && c.items[0].geometry[14] == 2.0
+    taper(mut c, a, a, 5.0, BLOOD)
+    line(mut c, a, a, 2.0, BLOOD, true)
+    assert c.count == 1
+    taper(mut c, a, b, 6.0, BLOOD)
+    assert c.items[1].count == 3
+    assert c.items[1].geometry[9] == 23.0 && c.items[1].geometry[11] == 17.0
+    line(mut c, a, b, 2.0, BLOOD, true)
+    let dash = c.items[2].geometry
+    assert dash[0] == 13.0 && dash[1] == 7.0 && dash[2] == -3.5
+}
+
 test "touch rim extends into empty space and respects tile boundaries" {
     let t = Table { layout: layout(320.0, 512.0, 1) }
     let edge = t.layout.cy + 5.5 * ROOT3 * t.layout.radius
@@ -29,7 +81,7 @@ test "hover stains the active button without changing its hit box or the paused 
     let g = fixture()
     let t = Table { dialog: MENU, layout: layout(1280.0, 900.0, 0) }
     let log = Log {}
-    let c = Canvas { items: [Draw {}; 1536], count: 0 }
+    let c = Canvas {}
     draw(mut c, mut t, g)
     let b = t.buttons[0]
     t.mouse = Point { x: b.x, y: b.y }
@@ -70,7 +122,7 @@ test "finished matches block resignation and promotion but allow replay" {
 test "finished online menus still open the room on desktop and touch" {
     let g = fixture()
     g.outcome = 1
-    let c = Canvas { items: [Draw {}; 1536], count: 0 }
+    let c = Canvas {}
     for touch in [0u32, 1] {
         let t = Table { layout: layout(1280.0, 900.0, touch), online: 1, dialog: MENU }
         draw(mut c, mut t, g)
@@ -91,7 +143,7 @@ test "cuts linger across queued legs and disappear with reduced motion" {
     place(mut g, 0, 3, 0, PAWN)
     assert submit(mut g, 2, Order { origin: hex(0, 3), to: hex(0, 2) }, false) == 0
     assert submit(mut g, 2, Order { origin: hex(0, 2), to: hex(0, 1) }, true) == 0
-    let c = Canvas { items: [Draw {}; 1536], count: 0 }
+    let c = Canvas {}
     for k in 0..18 {
         frame(mut t, mut g, mut log, 1280.0, 900.0, 0, 1, 0, 100.0)
         draw(mut c, mut t, g)
@@ -109,7 +161,7 @@ test "hit stop holds every mover on its route while the simulation and queue run
     let g = fixture()
     let log = Log {}
     let t = Table { local: 1 }
-    let c = Canvas { items: [Draw {}; 1536], count: 0 }
+    let c = Canvas {}
     place(mut g, 0, 1, 0, PAWN)
     place(mut g, 0, 0, 1, BISHOP)
     place(mut g, 2, -3, 1, ROOK)
@@ -157,7 +209,7 @@ test "a stop spans a queued turn without cutting the corner and reduced motion c
     let g = fixture()
     let log = Log {}
     let t = Table { local: 1 }
-    let c = Canvas { items: [Draw {}; 1536], count: 0 }
+    let c = Canvas {}
     place(mut g, 0, 1, 0, PAWN)
     assert submit(mut g, 2, Order { origin: hex(0, 1), to: Hex {} }, false) == 0
     assert submit(mut g, 2, Order { origin: Hex {}, to: hex(-1, 0) }, true) == 0
@@ -214,7 +266,7 @@ test "motion and results use only dark shadows inside the board" {
     let g = fixture()
     let log = Log {}
     let t = Table { local: 1 }
-    let c = Canvas { items: [Draw {}; 1536], count: 0 }
+    let c = Canvas {}
     place(mut g, 0, 4, 1, PAWN)
     t.selected[1] = 2
     assert submit(mut g, 2, Order { origin: hex(0, 4), to: hex(0, 5), promotion: QUEEN }, false) == 0
@@ -235,7 +287,7 @@ test "a full exchange preserves every casualty and leaves room for controls" {
     let g = Game { now: START }
     setup(mut g)
     let t = Table { local: 1, focused: 1, layout: layout(1280.0, 900.0, 0) }
-    let c = Canvas { items: [Draw {}; 1536], count: 0 }
+    let c = Canvas {}
     for i in 0..12 {
         let piece = Piece { kind: PAWN, side: (i % 2).to_u32() }
         remember(mut t, Event { at: START, tile: hex(i.to_i32() / 2 - 3, 0), piece, action: INTERCEPTION }, true)

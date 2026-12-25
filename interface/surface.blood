@@ -1,0 +1,80 @@
+namespace shell
+
+// Each browser surface owns a retained Blood scene. Only public labels and
+// dimensions cross this boundary. Game state and credentials stay outside.
+struct State {
+    surface: ui.web.Surface<str>
+    model: Model
+    brushes: Brushes = Brushes {}
+    density: f64 = 0.0, key: str = "", bounds: [f32; 2] = [0.0; 2]
+    pending: bool = false
+}
+
+@export("panel_open")
+pub fn open(width: f32, height: f32, reduced: bool) -> u64 {
+    std.hot.box_new<State>(State {
+        surface: ui.web.Surface.open<str>(width, height, reduced)
+        model: Model { width, height }
+    })
+}
+
+@export("panel_close")
+pub fn close(handle: u64) -> bool { std.hot.try_box_drop<State>(handle) }
+
+fn on(mut m: Model, move msg: str, move cmds: ui.Cmds<str>) -> ui.Cmds<str> {
+    m.action = move msg
+    cmds
+}
+
+fn write(mut out: [u8], text: [u8]) -> u32 {
+    if text.len() > out.len() { return 0 }
+    for i in 0..text.len() { out[i] = text[i] }
+    text.len().to_u32()
+}
+
+@export("panel_layout")
+pub fn layout(handle: u64, now: f64, width: f32, height: f32, labels: [u8], mut out: [u8]) -> u32 {
+    let fields = try { std.json.decode<Map<str, str>>(std.text.from_utf8_lossy(labels))? }
+        catch { std.json.Bad { .. } => return 0 }
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let frame = arrange(mut s, now, width, height, move fields)
+    write(mut out, std.json.encode(frame))
+}
+
+fn arrange(mut s: State, now: f64, width: f32, height: f32, move fields: Map<str, str>) -> Frame {
+    s.model = compose(move fields, width, height)
+    s.surface.win.invalidate()
+    let _ = s.surface.step_with(mut s.model, (now * 1000000.0).to_u64(), ui.engine.EV_RESIZE, 0,
+        (width * 16.0).to_i32(), (height.max(2048.0) * 16.0).to_i32(), draw, on)
+    project(s.model, s.surface, mut s.brushes)
+}
+
+@export("panel_paint")
+pub fn render(handle: u64, now: f64, hot: u32, pressed: u32, reduced: bool) -> bool needs { Graphics } {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return false }
+    defer { std.hot.box_put<State>(handle, move s) }
+    paint_panel(mut s.brushes, now, hot, pressed, reduced)
+}
+
+// Keyboard, pointer, touch and assistive activation all use the same
+// projected control ID, even when the controls change order between rounds.
+@export("panel_press")
+pub fn press(handle: u64, now: f64, bytes: [u8]) -> bool {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return false }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let action = std.text.from_utf8_lossy(bytes)
+    if action.is_empty() { return false }
+    let slot = s.surface.controls.len()
+    for item in s.brushes.nodes {
+        if item.action == action && item.slot >= 0 { slot = item.slot.to_u64(); break }
+    }
+    if slot >= s.surface.controls.len() { return false }
+    let node = s.surface.controls[slot]
+    if node.flags & ui.DISABLED != 0 { return false }
+    s.model.action = ""
+    let _ = s.surface.step_with(mut s.model, (now * 1000000.0).to_u64(),
+        ui.engine.EV_A11Y_ACTION, ui.engine.A11Y_ACT_PRESS,
+        node.id.to_u32().to_i32(), (node.id >> 32).to_u32().to_i32(), draw, on)
+    s.model.action == action
+}

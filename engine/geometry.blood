@@ -1,0 +1,115 @@
+namespace chess
+
+// Keep the scene centered on portrait and ultrawide displays. Allow a
+// little stretch before cropping so the outer smoke remains visible.
+@export("ui_crop")
+pub fn canvas_crop(mut out: [f64], iw: f64, ih: f64, width: f64, height: f64) {
+    crop(mut out, iw, ih, width, height)
+}
+
+pub fn crop(mut out: [f64], iw: f64, ih: f64, width: f64, height: f64) {
+    if out.len() < 4 || width <= 0.0 || height <= 0.0 { return }
+    let aspect = width / height
+    let w = iw.min(ih * aspect * 1.15)
+    let h = ih.min(iw / aspect * 1.15)
+    out[0] = (iw - w) / 2.0
+    out[1] = (ih - h) / 2.0
+    out[2] = w
+    out[3] = h
+}
+
+// Each image carries its atlas crop, destination offset, opacity, rotation
+// and optional clip. The hosts use the same path for clipping and painting.
+priv struct Path {
+    data: [f32; 24] = [0.0; 24]
+    count: u32 = 0
+}
+
+priv fn Path.vertex(mut path: Path, x: f64, y: f64) {
+    let k = 8 + path.count.to_u64() * 2
+    path.data[k] = x.to_f32()
+    path.data[k + 1] = y.to_f32()
+    path.count += 1
+}
+
+priv fn polygon(mut c: Canvas, path: Path, width: f64, color: u32) {
+    add_draw(mut c, Draw { op: 2, color, size: width.to_f32(), count: path.count,
+        geometry: path.data })
+}
+
+priv fn hexagon(mut c: Canvas, p: Point, radius: f64, width: f64, color: u32) {
+    let half = radius * 0.5
+    let dy = half * ROOT3
+    let path = Path {}
+    path.vertex(p.x + radius, p.y)
+    path.vertex(p.x + half, p.y + dy)
+    path.vertex(p.x - half, p.y + dy)
+    path.vertex(p.x - radius, p.y)
+    path.vertex(p.x - half, p.y - dy)
+    path.vertex(p.x + half, p.y - dy)
+    polygon(mut c, path, width, color)
+}
+
+// Broad at the base, sharp at the tip. Used for cuts, spray and the small
+// inward-pointing selection marks, never for a legal destination.
+priv fn taper(mut c: Canvas, base: Point, tip: Point, width: f64, color: u32) {
+    let d = tip.minus(base)
+    let length = d.length()
+    if length == 0.0 { return }
+    let dx = -d.y * width / (2.0 * length)
+    let dy = d.x * width / (2.0 * length)
+    let path = Path {}
+    path.vertex(base.x + dx, base.y + dy)
+    path.vertex(base.x - dx, base.y - dy)
+    path.vertex(tip.x, tip.y)
+    polygon(mut c, path, 0.0, color)
+}
+
+priv fn piece_art(mut c: Canvas, piece: Piece, p: Point, size: f64, angle: f64, opacity: f64, part: u32) {
+    let index = 6 - piece.kind + piece.side * 6
+    let half = size / 2.0
+    let clip = Path {}
+    clip.data[0] = ((index % 6) * 256).to_f32()
+    clip.data[1] = ((index / 6) * 256).to_f32()
+    clip.data[2] = 256.0
+    clip.data[3] = 256.0
+    clip.data[4] = -half.to_f32()
+    clip.data[5] = -half.to_f32()
+    clip.data[6] = opacity.to_f32()
+    clip.data[7] = angle.to_f32()
+    if part != 0 {
+        // Both fragments share the same diagonal before rotating apart.
+        let edge = if part == 1 { -half } else { half }
+        clip.vertex(-half, edge)
+        clip.vertex(-half, size * 0.286)
+        clip.vertex(half, -size * 0.286)
+        clip.vertex(half, edge)
+    }
+    let op = if part == 0 { 4 } else { FRAGMENT }
+    add_draw(mut c, Draw { op, color: index, x: p.x.to_f32(), y: p.y.to_f32(),
+        w: size.to_f32(), h: size.to_f32(), count: clip.count, geometry: clip.data })
+}
+
+priv fn brush(mut c: Canvas, b: Button, index: u32, progress: f64) {
+    let w = b.w + 6.0
+    let h = b.h + 6.0
+    let clip = Path {}
+    clip.data[0] = ((index % 3) * 256).to_f32()
+    clip.data[1] = ((index / 3) * 128).to_f32()
+    clip.data[2] = if index % 3 == 2 { 512.0 } else { 256.0 }
+    clip.data[3] = 128.0
+    clip.data[6] = 1.0
+    if progress < 1.0 {
+        let edge = w * progress * 1.1
+        clip.vertex(0.0, 0.0)
+        clip.vertex(edge, 0.0)
+        clip.vertex(edge - w * 0.09, h * 0.39)
+        clip.vertex(edge, h * 0.32)
+        clip.vertex(edge - w * 0.10, h * 0.70)
+        clip.vertex(edge - w * 0.03, h * 0.62)
+        clip.vertex(edge - w * 0.09, h)
+        clip.vertex(0.0, h)
+    }
+    add_draw(mut c, Draw { op: BUTTON_ART, color: index, x: (b.x - 3.0).to_f32(), y: (b.y - 3.0).to_f32(),
+        w: w.to_f32(), h: h.to_f32(), size: progress.to_f32(), count: clip.count, geometry: clip.data })
+}

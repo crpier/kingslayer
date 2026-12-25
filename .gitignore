@@ -6,5 +6,8 @@
 /.wrangler
 /server/.wrangler
 /server/target
-/server/engine/target
 /engine/.blood
+/interface/.blood
+/native/.blood
+/pages/.blood
+/.blood

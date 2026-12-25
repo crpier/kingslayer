@@ -1,77 +1,10 @@
-# CLAUDE.md
+# KINGSLAYER
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+The browser and Cloudflare Worker load the same Blood WebAssembly module. The offline Linux host depends on the same engine through `workspace.blood`. Keep desktop FFI in `native/` so the engine stays import-free.
 
-## Project Overview
-
-This is a hexagonal chess game implementation using Rust and Raylib for rendering. The game uses a hexagonal grid system with cube coordinates for tile positioning.
-
-## Build and Run Commands
-
-```bash
-# Build the project
-cargo build
-
-# Run the game
-cargo run
-
-# Build with optimizations
-cargo build --release
-
-# Run with release optimizations
-cargo run --release
-
-# Check code without building
-cargo check
-
-# Run tests (when available)
-cargo test
-
-# Run a specific test
-cargo test test_name
-```
-
-## Architecture
-
-### Coordinate System
-
-The game uses **cube coordinates** for hexagonal tiles, which use three coordinates (q, r, s) where q + r + s = 0. This system simplifies hexagonal grid math:
-
-- `CubeCoord`: The core coordinate type with q, r, s components
-- `from_vector()`: Converts screen coordinates to cube coordinates
-- `to_vector()`: Converts cube coordinates to screen coordinates for rendering
-- `round_hex()`: Handles floating-point to cube coordinate conversion
-
-The coordinate system uses a flat-top hexagonal orientation with pointy-top rendering (rotated by 30 degrees via the `draw_poly` rotation parameter).
-
-### Core Components
-
-- **Map**: Central game state container holding:
-  - `hexes`: HashMap of all hexagonal tiles
-  - `pieces`: HashMap of chess pieces by position
-  - `highlighted_location`: Currently highlighted hex under cursor
-  - `selected_location`: Currently selected hex (for piece movement)
-
-- **Hexagon**: Individual tile representation with color and highlight state
-
-- **Piece**: Chess piece with kind, position, and texture
-
-### Rendering Constants
-
-Key constants defined at the top of `src/main.rs`:
-- `TILE_RADIUS`: 45.0 (hex size)
-- `MAP_RADIUS`: 5 (creates 91 total hexagons)
-- `TEXTURE_SCALE`: 0.25 (piece image scaling)
-- `SCREEN_WIDTH/HEIGHT`: 1440x900
-
-### Game Loop Pattern
-
-The main loop follows this structure:
-1. `frame_reset()`: Clears transient state (like highlights)
-2. Update logic (cursor tracking, input handling)
-3. `draw()`: Renders hexes then pieces
-
-## Dependencies
-
-- **raylib**: Graphics rendering and window management
-- **anyhow**: Error handling with context
+- Keep rules and the 20 ms simulation in `engine/`. Use presentation time for effects so hit stop, reduced motion and frame rate cannot change match outcomes.
+- When changing drawing commands, keep `engine/drawing.blood`, `interface/canvas.blood` (Canvas 2D) and `native/paint.blood` (Cairo) in sync. `web/interface.js` copies active records between Wasm memories. Keep picking and layout in logical pixels.
+- For online changes, preserve the v1 checkpoints and private per-seat queues. See [the wire protocol](README.md#online-wire-protocol-v1).
+- Run `npm test` from the repository root. Run `npm run build:native` separately after drawing or ABI changes. Concurrent Blood builds can fail with “source was superseded by a newer owner”.
+- For visual changes, see [browser verification](README.md#offline-headless-browser-verification) and [native verification](README.md#verification). Use `node scripts/record-kingslayer.mjs --captures` after a web build to review impacts in motion.
+- For a requested production release, follow [Deploy KINGSLAYER](README.md#deploy-kingslayer). The `chess3` Pages project is separate.

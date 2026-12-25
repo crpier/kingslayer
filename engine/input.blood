@@ -70,6 +70,7 @@ pub struct Table {
     error: u32 = 0, error_until: u64 = 0
     focus_side: u32 = 0
     predicted: u64 = 0, forfeit: u32 = 0
+    outbox: Outbox = Outbox {}
     native: u32 = 0
     reduced: u32 = 0, finish_ms: u64 = 0
     motion_ms: u64 = 0, sheet_ms: u64 = 0, sheet: u32 = 0
@@ -83,6 +84,8 @@ pub struct Table {
 }
 
 @export("ui_reduce_motion")
+pub fn table_motion(mut t: Table, reduced: u32) { reduce_motion(mut t, reduced) }
+
 pub fn reduce_motion(mut t: Table, reduced: u32) {
     if reduced != 0 && t.reduced == 0 {
         t.cuts = [Cut {}; 24]
@@ -97,6 +100,8 @@ pub fn reduce_motion(mut t: Table, reduced: u32) {
 pub fn ui_size() -> u32 { std.mem.size_of<Table>().to_u32() }
 
 @export("ui_reset")
+pub fn table_reset(mut t: Table, online: u32, side: u32) { reset(mut t, online, side) }
+
 pub fn reset(mut t: Table, online: u32, side: u32) {
     t = Table { online, side, flipped: side, focus_side: side }
 }
@@ -122,6 +127,11 @@ priv fn remember(mut t: Table, ev: Event, fresh: bool) {
 }
 
 @export("ui_frame")
+pub fn table_frame(mut t: Table, mut g: Game, mut log: Log, w: f64, h: f64, touch: u32,
+    focused: u32, blocked: u32, ms: f64) {
+    frame(mut t, mut g, mut log, w, h, touch, focused, blocked, ms)
+}
+
 pub fn frame(mut t: Table, mut g: Game, mut log: Log, w: f64, h: f64, touch: u32,
     focused: u32, blocked: u32, ms: f64) {
     t.layout = layout(w, h, touch)
@@ -163,6 +173,10 @@ pub fn frame(mut t: Table, mut g: Game, mut log: Log, w: f64, h: f64, touch: u32
 }
 
 @export("ui_state")
+pub fn table_state(mut t: Table, paused: u32, error: u32, now: f64, forfeit: u32) {
+    state(mut t, paused, error, now, forfeit)
+}
+
 pub fn state(mut t: Table, paused: u32, error: u32, now: f64, forfeit: u32) {
     t.paused = paused
     t.snapshot_ms = now.to_u64()
@@ -171,24 +185,6 @@ pub fn state(mut t: Table, paused: u32, error: u32, now: f64, forfeit: u32) {
     if error != 0 {
         t.error = error
         t.error_until = now.to_u64() + 1500
-    }
-}
-
-@export("ui_events")
-pub fn events(mut t: Table, data: [f64]) {
-    // A snapshot repeats recent events. Compare with the previous batch,
-    // so two losses in the same tick both play, and neither plays twice.
-    let after = t.last_event_ms
-    t.events = 0
-    for i in 0..(data.len() / 7) {
-        let k = i * 7
-        let at = data[k].to_u64()
-        t.last_event_ms = std.num.max(t.last_event_ms, at)
-        remember(mut t, Event {
-            at, tile: hex(data[k + 1].to_i32(), data[k + 2].to_i32()),
-            piece: Piece { side: data[k + 3].to_u32(), kind: data[k + 4].to_u32() },
-            action: data[k + 5].to_u32(), winner: data[k + 6].to_u32(),
-        }, at > after && at + 350 >= t.snapshot_ms)
     }
 }
 
@@ -310,10 +306,11 @@ priv fn action(mut t: Table, mut g: Game, op: u32) -> u32 {
 }
 
 priv fn issue(mut t: Table, mut g: Game, mut data: [f64], side: u32) -> u32 {
-    let error = command(mut g, side, data)
+    let error = if t.online != 0 { predict(mut t.outbox, mut g, side, data) }
+        else { command(mut g, side, data) }
     t.error = error
     t.error_until = g.now + 1500
-    if error == 0 && t.online != 0 { return 1 }
+    if error == 0 && t.online != 0 && t.outbox.count == 1 { return 1 }
     0
 }
 
@@ -377,6 +374,11 @@ priv fn choose(mut t: Table, mut g: Game, side: u32, h: Hex, pos: Point, right: 
 }
 
 @export("ui_pointer")
+pub fn table_pointer(mut t: Table, mut g: Game, mut data: [f64], button: u32,
+    px: f64, py: f64, x: f64, y: f64) -> u32 {
+    pointer(mut t, mut g, mut data, button, px, py, x, y)
+}
+
 pub fn pointer(mut t: Table, mut g: Game, mut data: [f64], button: u32,
     px: f64, py: f64, x: f64, y: f64) -> u32 {
     t.hover = pick(t, x, y)
@@ -395,6 +397,10 @@ pub fn pointer(mut t: Table, mut g: Game, mut data: [f64], button: u32,
 }
 
 @export("ui_key")
+pub fn table_key(mut t: Table, mut g: Game, mut data: [f64], code: u32, shift: u32) -> u32 {
+    key(mut t, mut g, mut data, code, shift)
+}
+
 pub fn key(mut t: Table, mut g: Game, mut data: [f64], code: u32, shift: u32) -> u32 {
     if t.layout.small != 0 || t.blocked != 0 || t.focused == 0 { return 0 }
     if code == 27 { return action(mut t, mut g, BACK) }

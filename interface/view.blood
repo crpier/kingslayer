@@ -1,0 +1,149 @@
+namespace shell
+
+// One retained view for the toolbar and another for the modal. Each row
+// shares its Blood layout between paint, activation and the browser's
+// accessibility projection. The board keeps its own simulation clock.
+priv const IVORY: u32 = 0xfff5e9
+priv const MUTED: u32 = 0xc3cbd3
+priv const RED: u32 = 0xff6671
+
+struct Model {
+    action: str = ""
+    labels: Map<str, str> = Map.new()
+    items: Vec<Item> = []
+    width: f32, height: f32
+    content: f32 = 0.0, left: f32 = 0.0, pad: f32 = 0.0
+    choosing: bool = false, portrait: bool = false, short: bool = false
+    toolbar: bool = false
+}
+
+struct Item {
+    key: str, text: str
+    kind: str = "text"
+    note: str = "", subsize: f32 = 12.0, small: bool = false
+    x: f32 = 0.0, y: f32 = 0.0, w: f32 = 0.0, h: f32
+    size: f32 = 13.0, ink: u32 = IVORY
+    gap: f32 = 0.0, beside: bool = false, center: bool = false
+    button: bool = false, disabled: bool = false
+    brush: i32 = -1, slot: i32 = -1
+}
+
+fn field(labels: Map<str, str>, key: str) -> str {
+    labels.get_cloned(key) ?? ""
+}
+
+fn compose(move fields: Map<str, str>, width: f32, height: f32) -> Model {
+    let m = Model { width, height }
+    let screen = field(fields, "screen")
+    if screen == "toolbar" { toolbar(mut m, fields) }
+    else if screen == "choose" { chooser(mut m, fields) }
+    else { room(mut m, fields) }
+    m.labels = move fields
+    m
+}
+
+fn draw(m: Model, mut v: ui.View<str>) {
+    // The top-level node always receives the entire browser viewport.
+    v.col("window", ui.Box.fill()) { mut v => content(m, mut v) }
+}
+
+fn content(m: Model, mut v: ui.View<str>) {
+    let align: ui.Align = if m.portrait { .Center } else { .Start }
+    v.col("root", ui.Box { w: .Fixed { pt: m.content }, align }) { mut v =>
+        let i = 0u64
+        while i < m.items.len() {
+            let first = i
+            let width = m.items[i].w
+            i += 1
+            while i < m.items.len() && m.items[i].beside {
+                width += 8.0 + m.items[i].w
+                i += 1
+            }
+            let row = ui.Box { w: .Fixed { pt: width }, gap: 8.0, align: .Center,
+                pad: ui.Insets { left: 0.0, top: m.items[first].gap, right: 0.0, bottom: 0.0 } }
+            v.row_ix(first, row) { mut v =>
+                for j in first..i {
+                    let item = m.items[j]
+                    let style = v.style(ui.Style {
+                        font: ui.Font.aligned(item.size, ui.FACE_MEDIUM, if item.center { .Center } else { .Left })
+                        color: .Some(ui.Color.from_rgb(item.ink, 1.0))
+                        pad: ui.Insets.zero()
+                        opacity: if item.disabled { 0.65 } else { 1.0 }
+                    })
+                    let w = ui.Sizing.Fixed { pt: item.w }
+                    let h = ui.Sizing.Fixed { pt: item.h }
+                    if item.button {
+                        v.button_box(item.key, item.text, w, h, style, item.key.clone())
+                        if item.disabled { v.describe(ui.DISABLED, "") }
+                    } else { v.text_box(item.key, item.text, w, h, style) }
+                }
+            }
+        }
+    }
+}
+
+@derive(std.Json)
+struct Semantic {
+    id: str, label: str, description: str = "", disabled: bool = false
+    action: str = "", slot: i32 = -1
+    target: bool = false, x: f32 = 0.0, y: f32 = 0.0, w: f32 = 0.0, h: f32 = 0.0
+}
+
+fn semantics(m: Model, items: Vec<Item>) -> Vec<Semantic> {
+    let nodes: Vec<Semantic> = []
+    for i in 0..items.len() {
+        let item = items[i]
+        if m.toolbar && !item.button { continue }
+        let id = if m.toolbar { item.key.clone() } else { "online-${item.key}" }
+        let label = if item.kind == "text" { m.labels.get_cloned(item.key) ?? item.text.clone() } else { item.text.clone() }
+        nodes.push(Semantic { id: id.clone(), label: move label, target: item.button || item.kind == "input",
+            action: if item.button { item.key.clone() } else { "" }, slot: item.slot,
+            description: if item.button { item.note.clone() } else { "" }, disabled: item.disabled,
+            x: item.x, y: item.y, w: item.w, h: item.h })
+        if item.kind == "seat" { nodes.push(Semantic { id: "$id-state", label: item.note.clone() }) }
+    }
+    nodes
+}
+
+@derive(std.Json)
+struct Frame {
+    width: f32, height: f32, portrait: bool
+    nodes: Vec<Semantic>
+}
+
+fn project(m: Model, surface: ui.web.Surface<str>, mut brushes: Brushes) -> Frame {
+    let root = ui.key("window").child("root")
+    let r = surface.win.rect_of(root) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let height = (r.h + m.pad * 2.0).ceil()
+    let top = m.pad
+    if m.choosing {
+        height = m.height.max(r.h + 32.0)
+        top = (height - r.h) * 0.5
+        if m.portrait { top += (height * 0.2).min(top - 16.0) }
+    } else if m.toolbar {
+        height = m.height
+        top = (height - r.h) / 2.0
+    }
+    let items = m.items.clone()
+    let row = 0u64
+    for i in 0..items.len() {
+        if !items[i].beside { row = i }
+        let id = root.index(row).child(items[i].key)
+        let .Some(box) = surface.win.rect_of(id) else { continue }
+        items[i].x = m.left + box.x
+        items[i].y = top + box.y
+        items[i].w = box.w
+        items[i].h = box.h
+        if items[i].button {
+            for j in 0..surface.controls.len() {
+                if surface.controls[j].id == id.bits { items[i].slot = j.to_i32() }
+            }
+        }
+    }
+    if m.choosing && !m.portrait && !m.short && top + r.h + 36.0 < height * 0.95 {
+        items.push(Item { key: "credit", kind: "credit", text: "Built with Blood",
+            x: m.left, y: height * 0.95 - 16.0, w: 154.0, h: 16.0 })
+    }
+    brushes = Brushes { commands: paint(items, m.choosing), nodes: semantics(m, items) }
+    Frame { width: m.width, height, portrait: m.portrait, nodes: brushes.nodes.clone() }
+}

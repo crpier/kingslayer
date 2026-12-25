@@ -2,7 +2,7 @@
 
 A real-time hex chess variant built with [Anomaly Blood](https://github.com/anomalyco/blood) **0.0.22**. Both players move at once. Each side has **six power** for pieces in motion. A piece's power determines its movement cost and its strength in collisions.
 
-The browser and Cloudflare Worker use the same Blood WebAssembly module. Blood handles the rules, CPU, game controls, drawing commands, HUD and menus. JavaScript paints the commands with Canvas 2D and handles the browser, lobby and networking. The optional native Linux window runs the same Blood code offline.
+The browser and Cloudflare Worker share an import-free Blood WebAssembly module for the game, v1 protocol and multiplayer state machines. A second, browser-only module calls the engine directly, uses Blood’s [UI toolkit](https://github.com/anomalyco/blood/tree/v0.0.22/pkg/ui) for the title screen, multiplayer dialogs and toolbar, and paints through Canvas 2D bindings. The optional native Linux window runs the same engine offline.
 
 With Blood 0.0.22, Clang, matching `wasm-ld`, Node.js and npm installed:
 
@@ -17,6 +17,10 @@ Open **http://127.0.0.1:8787/**. Choose **Play offline**, or create a room with 
 The [title art, board background and chess pieces](assets/kingslayer/) were generated with ChatGPT Images. The six pieces were cut out, sized and recolored into two matching sets. The board geometry, legal moves and effects are drawn in Blood. All assets ship with the game. Fonts: [Bodoni Moda](assets/fonts/Bodoni-LICENSE), [IBM Plex Mono](assets/fonts/Plex-LICENSE), [Adwaita Sans](assets/fonts/LICENSE) and [Liberation Serif](assets/fonts/Liberation-LICENSE).
 
 ## Browser build
+
+`npm run build` compiles the engine, browser interface and a local Blood page generator in sequence. Edit `pages/document.blood` and `pages/style.blood` for the HTML and CSS. The generated `target/web/index.html` includes the accessible controls and embeds `web/host.js` so the retry button works even if every subsequent download fails. `target/web/404.html` works without JavaScript. Serve the whole `target/web/` directory together: the interface links to exports from the matching engine build.
+
+The inline loader starts `WebAssembly.compileStreaming` for both modules in parallel, before the external scripts run. `web/chess3.js` reuses those compiled modules and links the interface to the engine. Both responses need `Content-Type: application/wasm`, including when compressed.
 
 Open `/` to reach the **KINGSLAYER** title screen, a full-page chooser with **Play offline** (against the CPU or with someone on the same device) and **Play online** (invite a friend). No board, countdown or match clock starts until you choose; Escape or Back does not start a match.
 
@@ -52,7 +56,9 @@ Open **http://192.168.1.138:8080/** on the phone. Keep the terminal/server runni
 
 ### Build and serve locally
 
-Install [Blood v0.0.22](https://github.com/anomalyco/blood/releases/tag/v0.0.22) on `PATH` or in `~/.blood/bin`. Install Clang and LLVM LLD of the same major version (tested with LLVM 23). If `wasm-ld` isn't on `PATH`, set `BLOOD_WASM_LD` to its absolute path. The build script also checks `wasm-ld-23` and the linker bundled with Rustup. An older linker can fail with `Invalid summary version` when reading Clang's bitcode. The web build is independent of Rust, Emscripten, Raylib and native window libraries.
+Install [Blood v0.0.22](https://github.com/anomalyco/blood/releases/tag/v0.0.22) on `PATH` or in `~/.blood/bin`. Install Clang and LLVM LLD of the same major version (tested with LLVM 23). An older linker can fail with `Invalid summary version` when reading Clang's bitcode.
+
+Set `BLOOD_WASM_LD` to an absolute path to select a specific linker. Otherwise the build looks for `wasm-ld` on `PATH`, then `wasm-ld-23`, then a copy of the linker bundled with Rustup if available. A standalone LLVM installation is sufficient.
 
 ```sh
 npm run build
@@ -61,7 +67,7 @@ npx --yes http-server@14.1.1 target/web -a 127.0.0.1 -p 8080 -c-1
 
 Open **http://127.0.0.1:8080/** for static hosting. The module loader and assets need an HTTP origin.
 
-`npm run build:engine` produces `target/chess3.wasm`. `npm run build` does this and stages the same bytes with JS, HTML, images, fonts, licenses, `404.html` and `_headers` in `target/web/`. Serve the **whole directory** with `.wasm` as `application/wasm`. Static hosting supports solo and shared-device play. Online play also requires the same-origin endpoint below. Building does not publish anything.
+`npm run build:engine` produces `target/chess3.wasm`. `npm run build` also compiles `target/interface.wasm` and stages both modules with JS, HTML, images, fonts, licenses, `404.html` and `_headers` in `target/web/`. The first UI build needs access to the Blood packages pinned in `interface/package.lock`; to populate the cache in advance, run `blood pkg fetch` inside `interface/`. Serve the **whole directory** with `.wasm` as `application/wasm`. Static hosting supports solo and shared-device play. Online play also requires the same-origin endpoint below. Building does not publish anything.
 
 ### Invite-only online play
 
@@ -159,6 +165,7 @@ This uses isolated headless Chromium, requires HTTPS and produces the usual scre
 ```sh
 npm ci
 npx playwright install chromium
+npm run build
 npm run test:web-host
 npm run test:web
 npm run test:web-queue  # Requires a local build in target/web/
@@ -269,7 +276,7 @@ Level changes do not restart the game or cancel existing moves. They reset the C
 
 ## Native Linux build
 
-The optional X11/Xwayland host uses the system C compiler, `pkg-config`, X11, Cairo with Xlib and FreeType support, and FreeType development headers. It loads the same assets from the repository root. Online play is available in the browser.
+The optional desktop game builds on 64-bit Linux with Blood 0.0.22, Clang and the development libraries for X11, Cairo (Xlib and FreeType support) and FreeType. It runs under X11 or Xwayland. Blood compiles the desktop host and game engine together and links those system libraries directly. Run the game from the repository root so it can find its assets. Online play is available in the browser.
 
 ```sh
 npm run play:native
@@ -279,7 +286,7 @@ npm run play:native
 
 ## Verification
 
-`npm test` builds the web bundle, runs the Blood tests in release mode, then runs the Node tests for the Wasm adapter, browser host, online client and room logic. The Blood tests cover the opening, six-power limits, movement geometry, swept collisions, queued moves, promotion and outcomes. The adapter tests include mid-move checkpoint recovery and private queues.
+`npm test` builds the web bundle, runs the Blood tests in release mode, then runs the Node tests for the Wasm adapter, browser host, online client and room logic. Blood tests cover movement, collisions, power, promotion, outcomes, touch input, round transitions, reconnect deadlines and pending orders. The Node tests run the compiled Blood lobby, room and simulation with a controlled host clock. They check mid-move checkpoint recovery, private queues and hibernation. Build the engine before running `npm run test:web-host` separately.
 
 ```sh
 npm test
@@ -292,7 +299,7 @@ On Linux with an active Wayland desktop, Xwayland, xauth, a C compiler/X11 heade
 ./scripts/audit-native.sh
 ```
 
-This opens a disposable, authenticated Xwayland display and exercises mouse and keyboard events at 1280×900 and 1000×640. It checks F10 captures with OCR for power, selection, legal moves, rejection messages, simultaneous orders, flipped controls, dialogs and resignation. Paused captures with moves in flight must be byte-identical. Diagnostics and images stay in the fresh run directory.
+The audit compiles a separate C test driver that sends mouse and keyboard events through a disposable, authenticated Xwayland display at 1280×900 and 1000×640. It checks F10 captures with OCR for power, selection, legal moves, rejection messages, simultaneous orders, flipped controls, dialogs and resignation. Paused captures with moves in flight must be byte-identical. Diagnostics and images stay in the fresh run directory.
 
 For occasional native captures, pass `--capture-dir PATH` with an existing directory and press **F10**.
 
@@ -300,13 +307,26 @@ For occasional native captures, pass `--capture-dir PATH` with an existing direc
 
 - `engine/board.blood`, `orders.blood`, `simulation.blood`, `cpu.blood`: geometry, commitments, power, fixed-step travel, captures, outcomes and CPU.
 - `engine/input.blood`, `drawing.blood`, `hud.blood`, `dialogs.blood`: interaction, layout and drawing commands.
-- `engine/api.blood` and `web/codec.js`: shared ABI and versioned checkpoint adapter.
-- `web/chess3.js`, `host.js`, `online.js`: Canvas 2D host, browser events, lobby and multiplayer connection.
+- `engine/geometry.blood`: hexagons, tapered cuts, atlas crops, fragment and button clips, and background framing. Canvas 2D and Cairo consume the same 128-byte drawing commands. Blood compares the commands and UTF-8 labels with the previous frame to skip unchanged repaints.
+- `engine/flow.blood`, `motion.blood`, `impact.blood`: title lights, background animation, movement trails, global hit stop and capture effects.
+- `engine/endpoint.blood`: allowed origins, request routing, rate limit selection, body size policy, collision retries, HTTP responses and the room ID format shared with browser invites. The Worker streams the bounded request, hashes the seat token and calls the Durable Object's `create` RPC. The public endpoint and v1 protocol are unchanged.
+- `engine/connections.blood`: pending connection limits, hello deadlines, seat claims and replacement, message budgets, acknowledgements and socket attachments. The Worker assigns temporary socket IDs on each wake and hashes credentials before passing a hello to Blood.
+- `engine/room.blood`, `server.blood`: authoritative clock, command sequencing, votes, disconnect grace, expiry, snapshot scheduling, per-seat publications and hibernation recovery. The Durable Object supplies wall time and persists the named v1 record and token hashes before sending state.
+- `engine/client.blood`, `lobby.blood`: invites, room creation deadlines, session state, page suspension, reconnect backoff, heartbeat, bounded inbox, commands, focus requests, seat labels, available actions and status text.
+- `engine/browser.blood`, `bindings.blood`, `stage.blood`: frame timing, pixel density, repaint decisions, event subscriptions, gestures, keyboard routing, board availability and status announcements. Each frame drains network updates before simulation and local input afterwards. The client yields to the browser for socket writes and applies the delivery result before processing the next order.
+- `interface/screens.blood`, `view.blood`, `paint.blood`: responsive `ui.View` rows, text and buttons, `ui.kit` button metrics, and the custom brushstroke artwork. The presented node rectangles drive both drawing and hit targets.
+- `interface/runtime.blood`: direct Wasm calls into the engine for frame updates, scaling, background sampling and double buffering. Each module has its own memory. Only active `Draw` records and UTF-8 bytes cross into the painter. `interface/canvas.blood` mirrors the layout in `engine/drawing.blood`. The Worker and Linux build have no UI toolkit dependency.
+- `interface/surface.blood`, `document.blood`, `focus.blood`, `canvas.blood`: two retained `ui.web.Surface` instances, accessible names, descriptions, disabled states, logical bounds, dialog focus policy, brush animation and Canvas 2D painting. `web/interface.js` links the modules and provides DOM and graphics operations. Browser focus changes run after layout returns, since they can trigger more events.
+- `engine/prediction.blood`: replay unacknowledged orders against each new server position and release dependent commands one at a time.
+- `engine/api.blood`, `wire.blood`, `web/codec.js`: shared ABI, checkpoint validation, move history, queue privacy, v1 JSON conversion and Wasm memory bindings.
+- `web/chess3.js`, `host.js`, `online.js`: asset loading, animation callbacks, browser events, focus, recovery, clipboard access, tab-scoped credentials and socket I/O.
 - `server/src/` and `functions/api/online.js`: authoritative Worker, Durable Objects and Pages service-binding proxy.
-- `native/window.c`: X11 events and Cairo rendering via the Blood-generated C header.
+- `native/window.blood`, `paint.blood`: Linux event loop, asset lifetime, captures and Cairo rendering. `native/x11.blood` and `cairo.blood` declare system library functions through Blood’s `extern service` bindings. `workspace.blood` connects the desktop package to `engine/`.
 - `scripts/build-engine.sh`, `build-web.sh`, `build-native.sh`: Wasm, static bundle and optional Linux executable.
 - `scripts/audit-web.mjs`, `scripts/browser-input-test.js`, `scripts/check-web-captures.sh`: isolated headless input and rendered-HUD assertions.
 - `scripts/queue-input-test.mjs`: rendered desktop and touch queue regression.
-- `src/`, `server/engine/` and `scripts/record-demo.sh`: previous Rust implementation and its demo recorder, retained for reference. Cargo still runs that version. The Blood builds do not compile these sources.
+- `scripts/record-kingslayer.mjs`: deterministic Chromium recordings of matches, captures and menus.
 - `scripts/audit-native.sh`, `scripts/native-input-test.c`, `scripts/check-native-captures.sh`: isolated native inputs, fresh complete captures, and assertions on the rendered HUD.
-- `POLISH.md`: direct iteration notes and outstanding gameplay/testing priorities.
+- [POLISH.md](POLISH.md): gameplay regression checks and open playtesting questions.
+
+Run `npm run source:count` to measure the share of first-party production source written in Blood. It counts nonblank lines except `//` comment lines, excludes tests, scripts, manifests and dependencies, and counts the Blood page generator and JavaScript loader once each. Generated markup, binaries and assets are excluded. Shared browser and Worker bindings count under browser JavaScript.

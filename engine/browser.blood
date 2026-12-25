@@ -1,0 +1,267 @@
+namespace chess
+
+// Browser event callbacks enqueue logical pixels. Apply them only after
+// draining the network inbox and updating the layout for this frame.
+@repr(C) @derive(Copy)
+pub struct Press {
+    button: u32 = 0, code: u32 = 0, shift: u32 = 0
+    start: Point = Point {}, end: Point = Point {}
+}
+
+@repr(C)
+pub struct Browser {
+    inputs: [Press; 64] = [Press {}; 64], count: u64 = 0, next: u64 = 0
+    taps: u32 = 0, touching: u32 = 0, refocus: u32 = 0, finger: f64 = 0.0
+    down: Point = Point {}, origin: Point = Point {}
+    hover: u32 = 0, mouse: Point = Point {}
+    blocked: u32 = 1, previous: f64 = 0.0, elapsed: f64 = 0.0
+    round: u64 = 0, authority: Game = Game {}, delivering: u32 = 0
+    repaint: u32 = 1, density: f64 = 0.0
+    layer: Layer = Layer {}
+    stage: Stage = Stage {}
+}
+
+@export("ui_browser_size")
+pub fn browser_size() -> u32 { std.mem.size_of<Browser>().to_u32() }
+
+@export("ui_browser_init")
+pub fn browser_init(mut b: Browser) { b = Browser {} }
+
+@export("ui_clear")
+pub fn browser_clear(mut b: Browser, reset: bool) {
+    if reset { interrupt(mut b) } else { clear_inputs(mut b) }
+}
+
+@export("ui_touch_active")
+pub fn touch_active(b: Browser) -> bool { b.touching != 0 }
+
+priv fn interrupt(mut b: Browser) {
+    clear_inputs(mut b)
+    b.previous = 0.0
+}
+
+pub fn clear_inputs(mut b: Browser) {
+    b.count = 0
+    b.next = 0
+    b.taps = 0
+    b.touching = 0
+    b.refocus = 0
+    b.hover = 0
+}
+
+// Keep the entire refocus gesture out of the game, including releases on
+// hybrid devices that normally use the browser's mouse emulation.
+priv fn touch_route(mut b: Browser, op: u32, fingers: u32, focused: bool, coarse: bool) -> u32 {
+    if op == 0 && !focused {
+        clear_inputs(mut b)
+        b.refocus = 1
+        return 2
+    }
+    if b.refocus != 0 {
+        if fingers == 0 { b.refocus = 0 }
+        return 1
+    }
+    if coarse { 3 } else { 0 }
+}
+
+priv fn push_press(mut b: Browser, p: Press) {
+    if b.count >= b.inputs.len() { return }
+    b.inputs[b.count] = p
+    b.count += 1
+}
+
+priv fn mouse_input(mut b: Browser, op: u32, button: i32, x: f64, y: f64, focused: bool) -> bool {
+    let p = if op == 2 { Point { x: -1000.0, y: -1000.0 } } else { Point { x, y } }
+    if op != 0 { b.mouse = p; b.hover = 1 }
+    else if !focused { return true }
+    else if button == 0 || button == 2 {
+        push_press(mut b, Press { button: if button == 2 { 2 } else { 1 }, start: p, end: p })
+    }
+    false
+}
+
+priv fn keyboard_input(mut b: Browser, code: u32, shift: u32, repeated: u32) -> u32 {
+    let arrow = code >= 37 && code <= 40
+    if repeated == 0 || arrow { push_press(mut b, Press { code, shift }) }
+    if arrow || code == 8 || code == 32 { 1 } else { 0 }
+}
+
+// 0 start, 1 move, 2 end, 3 cancel. Measure drag distance in screen
+// pixels, but pick both endpoints in the unscaled canvas coordinate space.
+@export("ui_touch")
+pub fn browser_touch(mut b: Browser, op: u32, fingers: u32, id: f64, x: f64, y: f64,
+    left: f64, top: f64, sx: f64, sy: f64) {
+    touch_input(mut b, op, fingers, id, x, y, left, top, sx, sy)
+}
+
+pub fn touch_input(mut b: Browser, op: u32, fingers: u32, id: f64, x: f64, y: f64,
+    left: f64, top: f64, sx: f64, sy: f64) {
+    if op == 3 || fingers > 1 || sx <= 0.0 || sy <= 0.0 { b.touching = 0; return }
+    let p = Point { x, y }
+    let logical = Point { x: (x-left) * sx, y: (y-top) * sy }
+    if op == 0 {
+        b.touching = fingers
+        b.finger = id
+        b.down = p
+        b.origin = logical
+    } else if b.touching != 0 && b.finger == id {
+        if p.minus(b.down).length() > 12.0 { b.touching = 0; return }
+        if op == 2 {
+            b.touching = 0
+            if fingers != 0 || b.taps >= 16 { return }
+            let start = b.origin
+            push_press(mut b, Press { button: 1, start, end: logical })
+            b.taps += 1
+        }
+    }
+}
+
+priv fn rollback(mut b: Browser, mut t: Table, mut g: Game) {
+    sent(mut t, 0.0)
+    if t.online != 0 { g = b.authority.clone() }
+}
+
+priv fn apply_snapshot(mut b: Browser, mut t: Table, mut g: Game, mut data: [f64], s: Snapshot) -> u32 {
+    let view = std.json.decode<Checkpoint>(s.view) ?? { return 2 }
+    let side = seat_id(s.side) - 1
+    let fresh = t.online == 0 || b.round != s.round || t.side != side
+    if !fresh && view.now < b.authority.now { return 0 }
+    if load_game(mut b.authority, view) != 0 { return 2 }
+    if fresh {
+        reset(mut t, 1, side)
+        clear_inputs(mut b)
+        b.round = s.round
+    }
+    b.blocked = if s.blocked { 1 } else { 0 }
+    g = b.authority.clone()
+    state(mut t, if s.phase == "playing" { 0 } else { 1 },
+        if view.history.queue_failures.is_empty() { 0 } else { 8 }, g.now.to_f64(),
+        if s.forfeit is .None { 0 } else { 1 })
+    play_events(mut t, view.history.recent)
+    reconcile(mut t, mut g, mut data, s.ack.to_f64(), b.blocked)
+}
+
+priv fn drain(mut c: Client, mut b: Browser, mut t: Table, mut g: Game, mut data: [f64]) -> u32 {
+    while !c.inbox.is_empty() {
+        let .Some(entry) = c.inbox.try_remove(0) else { break }
+        match entry.kind {
+            "offline" => {
+                new_game(mut g)
+                reset(mut t, 0, 0)
+                clear_inputs(mut b)
+                b.blocked = 0
+                b.previous = 0.0
+            },
+            "state" => {
+                let s = std.json.decode<Snapshot>(entry.json) ?? { return 2 }
+                let result = apply_snapshot(mut b, mut t, mut g, mut data, s)
+                if result != 0 { return result }
+            },
+            "error" => {
+                if t.online != 0 {
+                    let paused = t.paused
+                    let forfeit = t.forfeit
+                    state(mut t, paused, 5, b.authority.now.to_f64(), forfeit)
+                }
+            },
+            "block" => {
+                b.blocked = 1
+                clear_inputs(mut b)
+                rollback(mut b, mut t, mut g)
+            },
+            "unblock" => { b.blocked = 0 },
+            _ => {}
+        }
+    }
+    0
+}
+
+@export("ui_browser_frame")
+pub fn browser_frame(mut b: Browser, mut t: Table, mut g: Game, mut log: Log, w: f64, h: f64,
+    touch: u32, focused: u32, now: f64) {
+    if focused == 0 || b.blocked != 0 || b.previous == 0.0 { b.elapsed = 0.0 }
+    else { b.elapsed += (now - b.previous).clamp(0.0, 100.0) }
+    b.previous = now
+    let delta = b.elapsed.floor()
+    b.elapsed -= delta
+    frame(mut t, mut g, mut log, w, h, touch, focused, b.blocked, delta)
+    if b.hover != 0 {
+        t.mouse = b.mouse
+        t.hover = pick(t, b.mouse.x, b.mouse.y)
+        b.hover = 0
+    }
+    if focused == 0 || b.blocked != 0 { clear_inputs(mut b) }
+}
+
+priv fn next_input(mut b: Browser, mut t: Table, mut g: Game, mut data: [f64]) -> u32 {
+    while b.next < b.count {
+        let p = b.inputs[b.next]
+        b.next += 1
+        let result = if p.button == 0 { key(mut t, mut g, mut data, p.code, p.shift) }
+            else { pointer(mut t, mut g, mut data, p.button, p.start.x, p.start.y, p.end.x, p.end.y) }
+        if result == 5 { clear_inputs(mut b); return 0 }
+        if result != 0 { return result }
+    }
+    b.next = 0
+    b.count = 0
+    b.taps = 0
+    0
+}
+
+// Drain snapshots before advancing the frame; drain local input afterwards.
+// Yield only for host I/O. Settle the synchronous socket write before the
+// next order so a failed send cannot release a dependent move.
+@export("ui_pump")
+pub fn pump(handle: u64, mut b: Browser, mut t: Table, mut g: Game, local: bool, delivered: f64,
+    now: f64, foreground: bool, online: bool, mut out: [u8]) -> i32 {
+    if b.delivering != 0 {
+        b.delivering = 0
+        if delivered == 0.0 { rollback(mut b, mut t, mut g) }
+        else { sent(mut t, delivered) }
+    }
+    if local && b.count == 0 { return 0 }
+    let .Some(c) = std.hot.try_box_take<Client>(handle) else { return -1 }
+    defer { std.hot.box_put<Client>(handle, move c) }
+    let data: [f64; 14] = [0.0; 14]
+    let op = if local { next_input(mut b, mut t, mut g, mut data) }
+        else { drain(mut c, mut b, mut t, mut g, mut data) }
+    if op == 0 { return 0 }
+    if !local && op != 1 { return -1 }
+    let action = match op { 1 => "order", 2 => "pause", 3 => "menu", 4 => "rematch", _ => return -1 }
+    let value = if op == 1 { encoded_command(data) } else { "" }
+    b.delivering = if op == 1 { 1 } else { 0 }
+    let e = ClientEvent { action, value: move value, now, foreground, online, ready: true }
+    let n = copy_text(mut out, std.json.encode(dispatch_client(mut c, move e)))
+    if n == 0 { -1 } else { n.to_i32() }
+}
+
+// The backing bitmap can change at fractional zoom even when the logical
+// layout stays fixed. A resize clears the bitmap, forcing one fresh paint.
+@export("ui_viewport")
+pub fn viewport(mut b: Browser, mut out: [f64], width: f64, height: f64, ratio: f64,
+    pixels_w: f64, pixels_h: f64) -> bool {
+    let density = ratio.clamp(1.0, 4.0)
+    let w = (width * density + 0.5).floor()
+    let h = (height * density + 0.5).floor()
+    let resize = b.density != ratio
+    b.density = ratio
+    out[0] = 0.0
+    out[1] = 0.0
+    if w > 0.0 && h > 0.0 && (w != pixels_w || h != pixels_h) {
+        out[0] = w
+        out[1] = h
+        out[2] = w / width
+        out[3] = h / height
+        b.repaint = 1
+    }
+    resize
+}
+
+@export("ui_present")
+pub fn present_board(mut b: Browser, mut t: Table, g: Game, mut display: Canvas, painted: Canvas, reduced: u32) -> u32 {
+    reduce_motion(mut t, reduced)
+    let count = draw(mut display, mut t, g)
+    if b.repaint == 0 && changed(display, painted) == 0 { return 0 }
+    b.repaint = 0
+    count
+}

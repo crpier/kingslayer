@@ -120,12 +120,6 @@ priv fn sync_poses(mut t: Table, g: Game, ms: u64) {
     }
 }
 
-priv fn fragment(mut c: Canvas, piece: Piece, p: Point, size: f64, angle: f64, opacity: f64, part: u32) {
-    add_draw(mut c, Draw { op: FRAGMENT, color: 6 - piece.kind + piece.side * 6,
-        x: p.x.to_f32(), y: p.y.to_f32(), w: size.to_f32(), h: angle.to_f32(),
-        size: opacity.to_f32(), count: part })
-}
-
 // Throw a fan along the incoming line of attack. Streaks break up into
 // falling drops as the two halves separate; the pool stays on the tile.
 priv fn spray(mut c: Canvas, hit: Impact, p: Point, axis: Point, r: f64, f: f64) {
@@ -175,7 +169,7 @@ priv fn deaths(mut c: Canvas, t: Table) {
             let side = if i == 0 { -1.0 } else { 1.0 }
             let q = Point { x: center.x + side * r * (0.05 + flight * 0.96),
                 y: center.y + side * r * (0.04 + flight * 0.56) }
-            fragment(mut c, piece, q, size, side * flight * 1.5, fade, i.to_u32() + 1)
+            piece_art(mut c, piece, q, size, side * flight * 1.5, fade, i.to_u32() + 1)
         }
         let cut = (1.0 - f * 2.9).max(0.0)
         if cut > 0.0 {

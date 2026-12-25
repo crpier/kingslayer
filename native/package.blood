@@ -1,0 +1,9 @@
+Package {
+    name: "desktop"
+    entry: "desktop.main"
+    deps: [Dep { name: "chess", allow_ffi: true }]
+    ffi: Ffi {
+        symbols: ["X*", "cairo_*", "FT_*"]
+        linux: Link { libs: ["X11", "cairo", "freetype"] }
+    }
+}

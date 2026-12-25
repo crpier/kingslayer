@@ -1,0 +1,67 @@
+namespace desktop
+
+const KEY_DOWN: i32 = 2
+const KEY_UP: i32 = 3
+const BUTTON: i32 = 4
+const MOTION: i32 = 6
+const LEAVE: i32 = 8
+const FOCUS_IN: i32 = 9
+const FOCUS_OUT: i32 = 10
+const EXPOSE: i32 = 12
+const CONFIGURE: i32 = 22
+const CLIENT_MESSAGE: i32 = 33
+// Key press/release, button press, leave, motion, exposure, structure and focus.
+const EVENT_MASK: i64 = 0x228067
+
+// Xlib's LP64 ABI. XEvent reserves 24 longs; the input events share the
+// same prefix for position, modifiers and the physical key/button number.
+@repr(C, union) struct Event {
+    kind: i32, input: Input, configure: Configure, message: Message, pad: [u64; 24]
+}
+
+@repr(C) @derive(Copy) struct Header {
+    kind: i32, serial: u64, sent: i32, display: u64, window: u64
+}
+
+@repr(C) struct Input {
+    header: Header, root: u64, child: u64, time: u64
+    x: i32, y: i32, root_x: i32, root_y: i32, state: u32, button: u32
+}
+
+@repr(C) @derive(Copy) struct Configure {
+    header: Header, target: u64, x: i32, y: i32, width: i32, height: i32
+}
+
+@repr(C) struct Message {
+    header: Header, atom: u64, format: i32, data: [u64; 5]
+}
+
+extern service X {
+    fn open(name: u64) -> u64 = "XOpenDisplay"
+    fn close(display: u64) -> i32 = "XCloseDisplay"
+    fn root(display: u64) -> u64 = "XDefaultRootWindow"
+    fn screen(display: u64) -> i32 = "XDefaultScreen"
+    fn visual(display: u64, screen: i32) -> u64 = "XDefaultVisual"
+    fn window(display: u64, parent: u64, x: i32, y: i32, w: u32, h: u32,
+        border_width: u32, border: u64, background: u64) -> u64 = "XCreateSimpleWindow"
+    fn title(display: u64, win: u64, text: std.ffi.CStr) -> i32 = "XStoreName"
+    fn select(display: u64, win: u64, mask: i64) -> i32 = "XSelectInput"
+    fn atom(display: u64, name: std.ffi.CStr, existing: i32) -> u64 = "XInternAtom"
+    fn protocols(display: u64, win: u64, @ptr atoms: [u64], n: i32) -> i32 = "XSetWMProtocols"
+    fn map_window(display: u64, win: u64) -> i32 = "XMapWindow"
+    fn pending(display: u64) -> i32 = "XPending"
+    fn next(display: u64, mut event: Event) -> i32 = "XNextEvent"
+    fn keysym(event: Event, index: i32) -> u64 = "XLookupKeysym"
+    fn flush(display: u64) -> i32 = "XFlush"
+}
+
+fn keycode(symbol: u64) -> u32 {
+    if symbol >= 97 && symbol <= 122 { return symbol.to_u32() - 32 }
+    if symbol >= 49 && symbol <= 52 { return symbol.to_u32() }
+    match symbol {
+        32 => 32, 0xff08 => 8, 0xff1b => 27, 0xff0d => 13,
+        44 => 188, 46 => 190,
+        0xff51 => 37, 0xff52 => 38, 0xff53 => 39, 0xff54 => 40,
+        _ => 0
+    }
+}
