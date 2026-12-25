@@ -1,9 +1,9 @@
 {
   "$schema": "../node_modules/wrangler/config-schema.json",
-  "name": "chess3-online",
+  "name": "game-rooms",
   "main": "src/index.js",
   "compatibility_date": "2026-10-25",
-  // The Pages service binding is the only production entry point.
+  "vars": {},
   "workers_dev": false,
   "preview_urls": false,
   "durable_objects": {
@@ -11,7 +11,7 @@
   },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["OnlineRoom"] }],
   "ratelimits": [
-    { "name": "CREATE_LIMIT", "namespace_id": "1001", "simple": { "limit": 12, "period": 60 } },
-    { "name": "CONNECT_LIMIT", "namespace_id": "1002", "simple": { "limit": 30, "period": 10 } }
+    { "name": "CREATE_LIMIT", "namespace_id": "3", "simple": { "limit": 12, "period": 60 } },
+    { "name": "CONNECT_LIMIT", "namespace_id": "4", "simple": { "limit": 30, "period": 10 } }
   ]
 }

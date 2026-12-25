@@ -5,6 +5,12 @@
 /node_modules
 /.wrangler
 /server/.wrangler
+/wrangler.json
+/server/*.local.json
+.dev.vars
+.dev.vars.*
+.env
+.env.*
 /server/target
 /engine/.blood
 /interface/.blood

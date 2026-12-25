@@ -45,14 +45,13 @@ On a browser whose primary pointer is touch, portrait uses the full-width board 
 - In local two-player mode, **Touch: White / Black** switches which side your taps, promotion preset and resignation control. Switching clears selections and discards any remaining taps from that frame, not committed or queued orders. This is shared-device simultaneous chess, **not alternating turns or online multiplayer**.
 - Background/focus interruptions pause the game and discard elapsed wall time. Fullscreen is optional; unavailable fullscreen produces a message, not a gameplay dependency. Real mobile tab/app switching still needs a device smoke test.
 
-To try a phone on the **same trusted LAN**, serve the existing build bound to your PC’s private LAN address, not `127.0.0.1` (which means the phone itself when opened there):
+To try a phone on the **same trusted LAN**, set `LAN_IP` to the computer’s private address and serve the existing build:
 
 ```sh
-# Replace this example with the PC's current LAN address.
-npx --yes http-server@14.1.1 target/web -a 192.168.1.138 -p 8080 -c-1
+npx --yes http-server@14.1.1 target/web -a "${LAN_IP:?Set LAN_IP first}" -p 8080 -c-1
 ```
 
-Open **http://192.168.1.138:8080/** on the phone. Keep the terminal/server running; Ctrl+C stops it and reboot stops it. This makes the static game available to that LAN, not a published site. Do not port-forward it or change firewall rules just to test. PC/phone guest-network isolation or a firewall may prevent access. Browser fullscreen availability and safe-area behavior vary by mobile browser.
+Open the server’s printed LAN URL on the phone. Keep the server running during the test and stop it with Ctrl+C. Guest-network isolation can prevent access. Avoid port forwarding or changing firewall rules for this test.
 
 ### Build and serve locally
 
@@ -99,7 +98,7 @@ WEB_CHROMIUM=/usr/bin/chromium node scripts/same-profile-test.mjs
 
 The same-profile test covers invite isolation across tabs and seat recovery on reload.
 
-To include the Pages Function and its `ONLINE` service binding in a local test, leave `npm run dev:online` running, start `npx wrangler pages dev target/web --port 8788` in a second terminal and run the same tests with `ONLINE_URL=http://127.0.0.1:8788/`.
+To include the Pages Function and its `ONLINE` service binding, copy `wrangler.example.json` to `wrangler.json` if you have no local configuration. Leave `npm run dev:online` running, start `npx wrangler pages dev target/web --port 8788` in a second terminal and run the same tests with `ONLINE_URL=http://127.0.0.1:8788/`. The service name must match the Worker in `server/wrangler.local.json` or, when absent, `server/wrangler.jsonc`.
 
 #### Online wire protocol (v1)
 
@@ -117,48 +116,41 @@ To include the Pages Function and its `ONLINE` service binding in a local test, 
 
   `phase` is `lobby`, `playing`, `paused`, `reconnecting`, or `finished`; `pauseBy` is the proposer, `remainingMs` is disconnect grace, and `forfeit` names the loser. `view` is null in the lobby and otherwise the complete opaque game view for that seat, including `view.now`, on every state.
 - `round` is an integer starting at 1. Command `seq` is a positive, increasing integer starting at 1 for each socket, without reset on rematch. `ack` starts at 0 and tracks the last processed sequence on that socket, including rejections, which also get a descriptive error. Do not retry commands across reconnects.
-- Same-origin only, no CORS: `https://kingslayer.crispier.me`, `https://chess3.crispier.me`, `https://chess3-cea.pages.dev`, `https://*.chess3-cea.pages.dev`, and HTTP `localhost` or `127.0.0.1` with a port for local testing.
+- The `Origin` header must match the request URL’s origin. Online play accepts the configured HTTPS site and optional preview hosts. Local testing also accepts HTTP `localhost` or `127.0.0.1` with an explicit port. There is no cross-origin API.
 
 ### Deploy KINGSLAYER
 
-[kingslayer.crispier.me](https://kingslayer.crispier.me/) uses a standalone Cloudflare Worker with static assets, HTTPS redirection and its own SQLite-backed Durable Objects. Its [configuration](server/kingslayer.jsonc) also manages the custom domain. The production commands below publish the working tree, including uncommitted changes, independently of the `chess3` Pages project.
+The standalone Cloudflare Worker serves the game, redirects HTTP to HTTPS and stores rooms in SQLite-backed Durable Objects. Local builds require no hosting configuration. Keep real hostnames, project names and rate-limit namespace IDs in the ignored files below.
+
+1. Copy `server/kingslayer.jsonc` to `server/kingslayer.local.json` once. Set the Worker `name`, custom domain in `routes[0].pattern` and `vars.SITE_ORIGIN` (the same domain with `https://` and no trailing slash). Preserve existing Worker names and rate-limit namespace IDs when updating a site.
+2. Authenticate with Wrangler and run the commands below from the repository root. Deployment publishes the working tree, including uncommitted changes. Verification reads the configured origin unless you supply a URL.
 
 ```sh
 npm run deploy:kingslayer
 npm run verify:kingslayer
-ONLINE_URL=https://kingslayer.crispier.me/ WEB_CHROMIUM=/usr/bin/chromium node scripts/online-input-test.mjs
+ONLINE_URL="$(node -p "require('./server/kingslayer.local.json').vars.SITE_ORIGIN")" WEB_CHROMIUM=/usr/bin/chromium node scripts/online-input-test.mjs
 ```
 
-### Separate chess3 Pages deployment
+### Optional Pages hosting
 
-The steps below are for staging; they do not imply multiplayer is live at **https://chess3.crispier.me/** or **https://chess3-cea.pages.dev/** (Pages project `chess3`, branch `main`). Pages' root `wrangler.jsonc` binds the new non-public `chess3-online` Worker as `ONLINE`, and `functions/api/online.js` forwards the same-origin endpoint to that binding.
+Pages uses a separate Worker through the `ONLINE` service binding in `functions/api/online.js`. Copy `wrangler.example.json` to `wrangler.json` and `server/wrangler.jsonc` to `server/wrangler.local.json` if those local files do not exist. Set the Pages project name and match the service binding to the Worker name. In the Worker configuration, set `vars.SITE_ORIGIN` to the exact HTTPS origin. Optionally set `vars.PREVIEW_HOST` to the project’s preview hostname without a scheme. This enables that host and its subdomains, so use a domain dedicated to the project.
 
 Check the Worker bundle and Pages proxy locally from the repo root:
 
 ```sh
 npm test
-npx wrangler deploy --dry-run --config server/wrangler.jsonc
+npx wrangler deploy --dry-run --config server/wrangler.local.json
 npx wrangler pages functions build --outdir target/pages-test
 ```
 
-For a real deployment, run `npx wrangler login` if needed, then publish the Worker before Pages. The Worker command updates the service used by every Pages deployment bound to `chess3-online`, including production. A Pages preview branch only isolates the frontend.
+Publish the Worker before Pages. Every branch bound to the Worker shares its room service. A preview branch isolates only the frontend.
 
 ```sh
-npx wrangler deploy --config server/wrangler.jsonc
-npx wrangler pages deploy target/web --project-name chess3 --branch online-preview
+npx wrangler deploy --config server/wrangler.local.json
+npx wrangler pages deploy target/web --branch online-preview
 ```
 
-The first command deploys the Worker and its SQLite Durable Object migration. On the returned Pages preview URL, run `npm run verify:web -- <preview-url>` and the online input test with `ONLINE_URL` set to that URL. Check invites, play and same-tab reload with two tabs in one profile before promoting. Only then use `npm run deploy:web` to upload the current local bundle to production, and run `npm run verify:web -- <production-url>` on both production hosts. Direct uploads include uncommitted changes and do not build, commit or push. No DNS changes are needed; Pages rollback is under **Workers & Pages → chess3 → Deployments**.
-
-To run the offline rendered-input regression suite **against a public deployment**, without opening your personal browser:
-
-```sh
-WEB_URL=https://chess3-cea.pages.dev/ WEB_CHROMIUM=/usr/bin/chromium npm run test:web
-# Or the primary custom domain:
-WEB_URL=https://chess3.crispier.me/ WEB_CHROMIUM=/usr/bin/chromium npm run test:web
-```
-
-This uses isolated headless Chromium, requires HTTPS and produces the usual screenshot/OCR reports. `WEB_AUDIT` and `WEB_MOBILE_CASE` can restrict the suite as below. Production checks do not change infrastructure or shared game state: each browser has its own local match. Real Android/iOS testing is still separate from touch emulation.
+Run `npm run verify:web -- <preview-url>` and the online tests with `ONLINE_URL` set to that URL. To test offline play against a hosted build, set `WEB_URL` to its HTTPS URL and run `npm run test:web`. After checking invites, play and same-tab reload, `npm run deploy:web` uploads the current build to the `main` branch. Run `npm run verify:web` to check the configured site.
 
 ### Offline headless browser verification
 

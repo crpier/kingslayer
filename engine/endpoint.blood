@@ -12,8 +12,9 @@ priv fn lower_hex(bytes: [u8]) -> bool {
     true
 }
 
-priv fn allowed_origin(origin: str) -> bool {
-    if origin == "https://kingslayer.crispier.me" || origin == "https://chess3.crispier.me" { return true }
+// The Worker supplies its own settings after checking the request URL.
+// Without a configured origin only loopback development is available.
+priv fn allowed_origin(origin: str, site: str, previews: str) -> bool {
     for local in ["http://localhost:", "http://127.0.0.1:"] {
         if origin.starts_with(local) {
             let port: [u8] = origin[local.len()..origin.len()]
@@ -22,8 +23,10 @@ priv fn allowed_origin(origin: str) -> bool {
             return true
         }
     }
-    if !origin.starts_with("https://") || !origin.ends_with("chess3-cea.pages.dev") { return false }
-    let prefix: [u8] = origin[8..origin.len() - "chess3-cea.pages.dev".len()]
+    if !origin.starts_with("https://") { return false }
+    if origin == site { return true }
+    if previews.is_empty() || origin.len() < 8 + previews.len() || !origin.ends_with(previews) { return false }
+    let prefix: [u8] = origin[8..origin.len() - previews.len()]
     let boundary = true
     for b in prefix {
         if b == '.' {
@@ -40,6 +43,7 @@ priv fn allowed_origin(origin: str) -> bool {
 @derive(std.Json)
 priv struct Request {
     stage: str = "route"
+    site: str = "", previews: str = ""
     origin: str = "", method: str = "", endpoint: bool = false, upgrade: bool = false
     query: bool = false, count: u32 = 0, room: str = ""
     json: bool = false, length: f64 = 0.0, body: bool = false
@@ -80,7 +84,9 @@ priv fn creation_result(r: Request) -> Endpoint {
 
 priv fn public_route(r: Request) -> Endpoint {
     if !r.endpoint { return Endpoint { status: 404, message: "Not found." } }
-    if !allowed_origin(r.origin) { return Endpoint { status: 403, message: "This origin cannot use online play." } }
+    if !allowed_origin(r.origin, r.site, r.previews) {
+        return Endpoint { status: 403, message: "This origin cannot use online play." }
+    }
     if r.method == "POST" {
         if r.query { return Endpoint { status: 400, message: "Unexpected query parameters." } }
         return Endpoint { limit: "CREATE_LIMIT" }

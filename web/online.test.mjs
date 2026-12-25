@@ -11,7 +11,7 @@ globalThis.Path2D = class {};
 const html = readFileSync(new URL('../target/web/index.html', import.meta.url), 'utf8');
 const script = readFileSync(new URL('./online.js', import.meta.url), 'utf8');
 const room = '9a'.repeat(16);
-const origin = 'https://chess3-cea.pages.dev';
+const origin = 'https://game.example';
 const invite = `${origin}/#join=${room}`;
 const key = 'chess3.online.seat.v1';
 const legacyKey = `chess3.online.v1.${room}`;
@@ -271,7 +271,7 @@ test('one click creates a private White lobby, which stays up until play or leav
   assert.equal(headers['Content-Type'], 'application/json');
   const [ws] = app.sockets;
   assert.equal(ws.savedAtDial, token);
-  assert.equal(ws.url, `wss://chess3-cea.pages.dev/api/online?room=${room}`);
+  assert.equal(ws.url, `wss://game.example/api/online?room=${room}`);
   assert.equal(app.location.href, invite);
   assert.deepEqual(ws.sent, []);
   ws.open();

@@ -11,7 +11,7 @@ const reply = ({ status, headers, message, room }) =>
 
 export default {
   async fetch(request, env) {
-    const route = routeRequest(policy, request);
+    const route = routeRequest(policy, request, env);
     if (route.status) return reply(route);
     if (!(await env[route.limit].limit({ key: address(request) })).success) {
       return reply(policy({ stage: "limited", method: request.method }));
@@ -36,7 +36,7 @@ export class OnlineRoom extends DurableObject {
   }
   create(room, digest) { return this.room.create(room, digest); }
   async fetch(request) {
-    const route = routeRequest(policy, request);
+    const route = routeRequest(policy, request, this.env);
     if (!route.room) return reply(route.status ? route : policy({ stage: "missing" }));
     const [client, server] = Object.values(new WebSocketPair());
     const result = await this.room.open(server, address(request));

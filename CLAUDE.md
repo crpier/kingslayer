@@ -7,4 +7,4 @@ The browser and Cloudflare Worker load the same Blood WebAssembly module. The of
 - For online changes, preserve the v1 checkpoints and private per-seat queues. See [the wire protocol](README.md#online-wire-protocol-v1).
 - Run `npm test` from the repository root. Run `npm run build:native` separately after drawing or ABI changes. Concurrent Blood builds can fail with “source was superseded by a newer owner”.
 - For visual changes, see [browser verification](README.md#offline-headless-browser-verification) and [native verification](README.md#verification). Use `node scripts/record-kingslayer.mjs --captures` after a web build to review impacts in motion.
-- For a requested production release, follow [Deploy KINGSLAYER](README.md#deploy-kingslayer). The `chess3` Pages project is separate.
+- For a requested release, follow [Deploy KINGSLAYER](README.md#deploy-kingslayer). Keep site names, domains and deployment IDs in ignored local configuration.

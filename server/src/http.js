@@ -3,9 +3,10 @@ export const hex = bytes => Array.from(bytes, byte => byte.toString(16).padStart
 export const tokenHash = async token =>
   hex(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token))));
 
-export function routeRequest(policy, request) {
+export function routeRequest(policy, request, env) {
   const url = new URL(request.url), origin = request.headers.get("Origin"), room = url.searchParams.get("room");
   return policy({
+    site: env.SITE_ORIGIN, previews: env.PREVIEW_HOST,
     endpoint: url.pathname === "/api/online", method: request.method.length <= 8 ? request.method : "",
     origin: origin === url.origin && origin.length <= 512 ? origin : "",
     upgrade: request.headers.get("Upgrade")?.toLowerCase() === "websocket",

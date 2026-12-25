@@ -16,4 +16,4 @@ See [recording instructions](README.md#browser-build), [browser verification](RE
 - Can players predict when power returns and when a promotion will make a queued move too expensive?
 - Do touch selection, rotation and backgrounding work consistently on physical Android and iOS devices? Check desktop focus changes on a normal Linux session as well.
 
-The [earlier iteration log](https://github.com/crpier/kingslayer/blob/26afcb32524220bdb292ea465540f1ca9002d308/POLISH.md) records the original experiments and their test results.
+Earlier experiments and test results are in the Git history of this file.

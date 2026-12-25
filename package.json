@@ -8,17 +8,17 @@
     "build:native": "bash scripts/build-native.sh",
     "source:count": "node scripts/count-source.mjs",
     "play:native": "npm run build:native && ./target/native/chess3",
-    "dev:online": "wrangler dev --config server/wrangler.jsonc --assets target/web --port 8787",
+    "dev:online": "config=server/wrangler.local.json; if [ ! -f \"$config\" ]; then config=server/wrangler.jsonc; fi; wrangler dev --config \"$config\" --assets target/web --port 8787",
     "test": "npm run build && npm run test:blood && node --test web/*.test.mjs server/src/*.test.js",
     "test:blood": "cd engine && PATH=\"$PATH:$HOME/.blood/bin\" blood test chess --release",
     "test:online-room": "npm run build:engine && node --test server/src/*.test.js",
     "test:web-host": "node --test web/host.test.mjs",
     "test:web": "node scripts/audit-web.mjs",
     "test:web-queue": "node scripts/queue-input-test.mjs",
-    "deploy:kingslayer": "npm test && wrangler deploy --config server/kingslayer.jsonc",
-    "verify:kingslayer": "node scripts/check-web-deployment.mjs https://kingslayer.crispier.me/",
-    "deploy:web": "wrangler pages deploy target/web --project-name chess3 --branch main",
-    "verify:web": "node scripts/check-web-deployment.mjs"
+    "deploy:kingslayer": "npm test && wrangler deploy --config server/kingslayer.local.json",
+    "verify:kingslayer": "node scripts/check-web-deployment.mjs server/kingslayer.local.json",
+    "deploy:web": "test -f wrangler.json && wrangler pages deploy target/web --branch main",
+    "verify:web": "node scripts/check-web-deployment.mjs server/wrangler.local.json"
   },
   "devDependencies": {
     "playwright": "1.64.0",

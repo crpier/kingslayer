@@ -418,15 +418,24 @@ test("the playing watchdog recovers missing sockets without playing through down
 
 test("origin allowlist and streamed create-body guard", async () => {
   const policy = requestPolicy(module);
-  const allowedOrigin = origin => policy({ endpoint: true, method: "POST", origin: origin ?? "",
-    query: false, count: 0, room: "", upgrade: false }).status === 0;
-  for (const origin of ["https://kingslayer.crispier.me", "https://chess3.crispier.me", "https://chess3-cea.pages.dev", "https://preview.chess3-cea.pages.dev", "http://localhost:8787", "http://127.0.0.1:8787"]) {
-    assert.equal(allowedOrigin(origin), true);
+  const configured = { site: "https://game.example", previews: "builds.example" };
+  const allowedOrigin = (origin, settings = configured) => policy({
+    endpoint: true, method: "POST", origin: origin ?? "", ...settings,
+  }).status === 0;
+  for (const origin of ["http://localhost:8787", "http://127.0.0.1:8787"]) {
+    assert.equal(allowedOrigin(origin, {}), true);
   }
-  for (const origin of [null, "null", "http://localhost", "http://localhost.bad:8787", "https://chess3-cea.pages.dev.bad", "http://chess3.crispier.me", "https://foo.pages.dev", "https://chess3.crispier.me:8443", "http://kingslayer.crispier.me", "https://kingslayer.crispier.me.bad"]) {
-    assert.equal(allowedOrigin(origin), false);
+  for (const origin of [configured.site, "https://builds.example", "https://branch.builds.example"]) {
+    assert.equal(allowedOrigin(origin), true, origin);
+    assert.equal(allowedOrigin(origin, {}), false, origin);
   }
-  const post = (body, contentType = "application/json") => new Request("https://chess3.crispier.me/api/online", {
+  assert.equal(allowedOrigin("https://branch.builds.example", { site: configured.site }), false);
+  for (const origin of [null, "null", "http://localhost", "http://localhost.bad:8787", "https://builds.example.bad",
+    "https://otherbuilds.example", "https://branch..builds.example", "http://game.example", "https://game.example:8443",
+    "https://game.example.bad", "https://sub.game.example", "https://unrelated.example"]) {
+    assert.equal(allowedOrigin(origin), false, String(origin));
+  }
+  const post = (body, contentType = "application/json") => new Request(`${configured.site}/api/online`, {
     method: "POST", headers: { "Content-Type": contentType }, body,
   });
   const read = request => readCreateToken(policy, request);
@@ -465,9 +474,10 @@ test("Blood bounds room creation retries and selects public response headers", a
 
 test("the public endpoint selects a limit only after validating the exact origin, method and query", () => {
   const policy = requestPolicy(module);
-  const site = "https://preview.chess3-cea.pages.dev";
+  const site = "https://branch.builds.example";
+  const env = { SITE_ORIGIN: "https://game.example", PREVIEW_HOST: "builds.example" };
   const route = (method, query, origin = site, upgrade = true) => routeRequest(policy,
-    new Request(`${site}/api/online${query}`, { method, headers: { Origin: origin, Upgrade: upgrade ? "WebSocket" : "" } }));
+    new Request(`${site}/api/online${query}`, { method, headers: { Origin: origin, Upgrade: upgrade ? "WebSocket" : "" } }), env);
   const query = `?room=${ROOM}`;
   assert.equal(route("POST", "").limit, "CREATE_LIMIT");
   assert.equal(route("GET", query).limit, "CONNECT_LIMIT");
@@ -475,7 +485,7 @@ test("the public endpoint selects a limit only after validating the exact origin
   assert.equal(route("POST", query).status, 400);
   assert.equal(route("PUT", "").status, 405);
   assert.equal(route("GET", query, site, false).status, 426);
-  assert.equal(route("GET", query, "https://kingslayer.crispier.me").status, 403);
+  assert.equal(route("GET", query, env.SITE_ORIGIN).status, 403);
   for (const bad of [query.toUpperCase(), `${query}&room=${ROOM}`, `${query}&extra`, `?room=${"g".repeat(32)}`]) {
     assert.equal(route("GET", bad).status, 400);
   }

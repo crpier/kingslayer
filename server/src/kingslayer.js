@@ -5,7 +5,7 @@ export { OnlineRoom } from "./index.js";
 export default {
   fetch(request, env) {
     const url = new URL(request.url);
-    if (url.protocol === "http:" && url.hostname === "kingslayer.crispier.me") {
+    if (url.protocol === "http:" && `https://${url.host}` === env.SITE_ORIGIN) {
       url.protocol = "https:";
       return Response.redirect(url, 308);
     }

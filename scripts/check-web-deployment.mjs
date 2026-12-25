@@ -3,7 +3,12 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 
-const base = new URL(process.argv[2] || 'https://chess3.crispier.me/');
+const args = process.argv.slice(2);
+const config = args[0]?.endsWith('.local.json') ? args.shift() : undefined;
+const target = args[0] || process.env.WEB_URL ||
+  (config && JSON.parse(await readFile(config, 'utf8')).vars?.SITE_ORIGIN);
+assert.ok(target, 'Pass a site URL or set WEB_URL or vars.SITE_ORIGIN in the local Worker configuration.');
+const base = new URL(target);
 assert.equal(base.protocol, 'https:', 'Deployment checks require HTTPS');
 if (!base.pathname.endsWith('/')) base.pathname += '/';
 const files = ['index.html', 'online.js', 'chess3.js', 'chess3.wasm', 'codec.js',
